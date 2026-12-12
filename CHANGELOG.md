@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/): a major version changes the plugin layout or the
 helper command line, a minor version adds a device or a page, a patch fixes a bug.
 
+## [Unreleased]
+
+- Docs: say that "Set up" also installs the missing packages of a device with `pacman` (one `pkexec` prompt, uses the network) and that undo removes only the packages it installed. Packages are listed per device in `docs/dependencies.md`.
+
 ## [4.1.0] - 2026-12-11
 
 First public version. Command center for your desk: Logitech G PRO X SUPERLIGHT, MX Master 3 and MX Keys Mini,

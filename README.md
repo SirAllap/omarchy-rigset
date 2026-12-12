@@ -19,7 +19,7 @@ Every desk device ships its own app, with its own window and its own update. Rig
     omarchy plugin add https://github.com/SirAllap/omarchy-rigset.git --enable
     omarchy bar put io.github.sirallap.rigset --section right
 
-Then open the panel and press **Set up** once on a device page that asks for it (one `pkexec` prompt; it installs only the udev rule files that device needs).
+Then open the panel and press **Set up** once on a device page that asks for it (one `pkexec` prompt). It installs that device's udev rule files and the packages of that device that are missing (`pacman -S --needed --noconfirm`, listed in [docs/dependencies.md](docs/dependencies.md)). The panel shows what it will do before you click. pacman uses the network. The undo button removes only the packages Set up installed.
 
 **Update:** `omarchy plugin update io.github.sirallap.rigset`, then press **Set up** again to refresh an installed rule.
 **Remove:** `omarchy plugin remove io.github.sirallap.rigset`. Before you do, stop the helpers and clean up the user units and udev rules Rigset may have left: see [Removal](docs/removal.md).
@@ -101,7 +101,7 @@ Commands: `omarchy-shell io.github.sirallap.rigset toggle` (also `open`, `close`
 
 ## Requirements
 
-Omarchy 4.6 or newer (tested on 4.6.1), Python 3, `hyprctl`, `wpctl` / `pactl` (PipeWire) and `amixer`. Each device lists what else it needs (`ddcutil`, `bluez`, `jq`, `upower` ...) in `helpers/<id>.requirements.json`; the panel shows what is missing. The panel uses the "JetBrainsMono Nerd Font Propo" font, which is not shipped. The PRO X needs nothing installed by hand: the MIT-licensed HID++ module of `gpro-control` is bundled in `helpers/gpro_control/` (see [NOTICE](NOTICE)). Offline, no account, no telemetry. Detail: [docs/dependencies.md](docs/dependencies.md).
+Omarchy 4.6 or newer (tested on 4.6.1), Python 3, `hyprctl`, `wpctl` / `pactl` (PipeWire) and `amixer`. Each device lists what else it needs (`ddcutil`, `bluez`, `jq`, `upower` ...) in `helpers/<id>.requirements.json`; the panel shows what is missing, and "Set up" can install the missing packages. The panel uses the "JetBrainsMono Nerd Font Propo" font, which is not shipped. The PRO X needs nothing installed by hand: the MIT-licensed HID++ module of `gpro-control` is bundled in `helpers/gpro_control/` (see [NOTICE](NOTICE)). No account, no telemetry. Network only for the pacman packages and the optional RNNoise download, both started by your click on "Set up". Detail: [docs/dependencies.md](docs/dependencies.md).
 
 ## More
 
