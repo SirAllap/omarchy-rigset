@@ -1,0 +1,54 @@
+name: CI
+
+# Lint, catalog checks and the Python/node unit tests: none of them need Quickshell or hardware. The tests that load
+# QML with Quickshell skip themselves here (they skip, never fail); they run locally: see tests/README.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and i18n
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install ruff and shellcheck
+        run: |
+          # ubuntu-latest's python is PEP 668 "externally managed": pip install --user fails, so ruff goes in a venv
+          python3 -m venv "$HOME/.ruff-venv"
+          "$HOME/.ruff-venv/bin/pip" install --quiet ruff
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Lint
+        run: |
+          export PATH="$HOME/.ruff-venv/bin:$PATH"
+          sh tests/lint.sh
+      - name: i18n catalog (no key missing from es.json)
+        run: |
+          python3 -I scripts/i18n-check.py --strict | tee /tmp/i18n.txt || true
+          grep -qx 'missing in es.json: 0' /tmp/i18n.txt
+
+  unit:
+    name: Unit tests (no Quickshell, no hardware)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Pillow and node
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil nodejs
+      - name: Run the unit tests
+        env:
+          BORNE_FAKE: "1"
+          FBP_FAKE: "1"
+          RIGSET_TEST_TIMEOUT: "240"
+        run: python3 -m unittest discover -s tests -p 'test_*.py'

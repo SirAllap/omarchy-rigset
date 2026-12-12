@@ -1,0 +1,77 @@
+#!/usr/bin/python3
+"""Fake bt-ctl for tests: two headphones that share one codec each (BlueZ gives a codec to one device at a time).
+State in $FAKE_STATE (json), every call logged to $FAKE_LOG. FAKE_FAIL=1 makes the second step of a swap fail. Touches no device."""
+import json, os, sys
+ST = os.environ["FAKE_STATE"]
+RANK = ["ldac", "aac", "sbc_xq", "sbc"]
+LAB = {"ldac": "LDAC", "aac": "AAC", "sbc": "SBC", "sbc_xq": "SBC-XQ"}
+INIT = {"11:22:33:44:55:66": {"name": "Acme Over-ear", "offers": ["sbc", "sbc_xq", "aac"], "active": "sbc"},
+        "AA:BB:CC:00:11:22": {"name": "Acme Buds", "offers": ["sbc", "sbc_xq", "aac"], "active": "aac"}}
+a = sys.argv[1:]
+if a == ["serve"]:
+    sys.exit(2)
+with open(os.environ.get("FAKE_LOG", "/dev/null"), "a") as f:
+    f.write(" ".join(a) + "\n")
+if not os.path.exists(ST):
+    json.dump(INIT, open(ST, "w"))
+S = json.load(open(ST))
+
+
+def save():
+    json.dump(S, open(ST, "w"))
+
+
+def held(addr):
+    return {d["active"]: (x, d["name"]) for x, d in S.items() if x != addr}
+
+
+def best(addr, avoid):
+    busy = set(held(addr)) | {avoid}
+    free = [c for c in S[addr]["offers"] if c not in busy]
+    free.sort(key=lambda c: RANK.index(c))
+    return free[0] if free else ""
+
+
+def status(addr):
+    d, h = S[addr], held(addr)
+    codecs = []
+    for c in sorted(d["offers"], key=lambda c: -RANK.index(c)):
+        e = {"id": c, "profile": "a2dp-sink-" + c, "label": LAB[c], "active": c == d["active"], "holder": ""}
+        if c in h and c != d["active"]:
+            b = best(h[c][0], c)
+            e.update(holder=h[c][1], holder_addr=h[c][0], holder_best=LAB[b] if b else "")
+        codecs.append(e)
+    return {"ok": True, "address": addr, "connected": True, "name": d["name"], "battery": 80, "card": "c", "active": d["active"], "active_label": LAB[d["active"]],
+            "codecs": codecs, "ldac": {"offered": False, "quality": "auto", "options": [], "readback": False},
+            "lowlat": {"target": "sbc", "on": d["active"] == "sbc", "restore": ""}, "latency_ms": None, "hosts": None, "services": [], "service_names": [], "firmware": ""}
+
+
+cmd, addr = a[0], a[1]
+if cmd == "status":
+    r = status(addr)
+elif cmd == "codec":
+    c = a[2]
+    if c in held(addr):
+        r = {"ok": False, "code": "codec_busy", "codec": LAB[c], "holder": held(addr)[c][1], "error": "%s is in use by %s" % (LAB[c], held(addr)[c][1])}
+    else:
+        S[addr]["active"] = c; save(); r = status(addr)
+elif cmd == "swap":
+    c = a[2]
+    if c not in held(addr):
+        S[addr]["active"] = c; save(); r = status(addr)
+    else:
+        other, name = held(addr)[c]
+        b = best(other, c)
+        if not b:
+            r = {"ok": False, "code": "codec_busy", "codec": LAB[c], "holder": name, "error": "no free codec"}
+        else:
+            S[other]["active"] = b
+            if os.environ.get("FAKE_FAIL") == "1":
+                S[other]["active"] = c   # the other one is put back
+                r = {"ok": False, "codec": LAB[c], "holder": name, "restored": True, "error": "the headphones did not switch to " + c}
+            else:
+                S[addr]["active"] = c; r = dict(status(addr), moved={"name": name, "address": other, "codec": LAB[b]})
+            save()
+else:
+    r = {"ok": False, "error": "unknown command"}
+print(json.dumps(r))

@@ -1,0 +1,10 @@
+{
+  "_note": "One table of device ids for helpers and QML. Ids only. Per-unit numbers are read from the device at run time.",
+  "logitech": {"vid": "046D", "master": {"bus": "0005", "pid": "B023", "name_re": "^MX Master 3", "receiver_pid": "4082"}, "keys": {"bus": "0005", "pid": "B36A", "name_re": "^MX Keys"}},
+  "keychron_q3": {"vid": "3434", "pids": ["0121", "0123"], "hid_pid": "0123", "name_re": "\\bQ3$"},
+  "yeti": {"card": "Nano", "knob_name": "Blue Microphones Yeti Nano Consumer Control"},
+  "builtin_names": ["^WH-1000XM", "^MX (Master|Keys|Anywhere)", "Keychron", "Yeti", "Logitech|PRO X", "Rigset", "DH747 BCORNE"],
+  "supported_bt": ["WH-1000XM[345]", "ATH-M50x", "FreeBuds Pro"],
+  "ath": {"name": "ATH-M50xBT2", "name_re": "ATH-M50x"},
+  "audio": {"pci_sink_prefix": "alsa_output.pci-", "pci_sink_suffix": ".analog-stereo", "no_linux_eq": ["ATH-M50x"]}
+}

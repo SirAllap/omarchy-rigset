@@ -1,0 +1,1650 @@
+#!/usr/bin/env -S python3 -I
+"""Small JSON bridge between the Rigset bar widget and gpro-control's HID++ code.
+
+  rigset-ctl status                    print one JSON object
+  rigset-ctl watch                     long-running: one JSON line each time the gaming mouse goes on/off the air (HID++ ping, 0x41 notices; reads only)
+  rigset-ctl ping                      one fast presence check (0.3 s ping), for the panel opening: {ok, online, perm, ms}
+  rigset-ctl apply [--dpi N] [--rate MS]   host mode, then set DPI and/or report rate
+  rigset-ctl onboard                   hand control back to the onboard profile
+  rigset-ctl load                      print saved settings (profiles, auto-switch)
+  rigset-ctl save JSON                 store settings (validated) and print them
+  rigset-ctl restart-appwatch [--dry-run]               after a plugin install or update: restart the rigset-appwatch unit (only if it runs) so it runs the new code
+  rigset-ctl migrate-units [--dry-run] [--plugin DIR] one-off: rewrite installed user units' ExecStart to helpers/, daemon-reload
+  rigset-ctl selftest                  no hardware: banned HID++ calls are refused, allowed reads pass
+  rigset-ctl icon CLASS PID TITLE      cache the app icon as a PNG, print {ok, path}; no HID access
+"""
+import json
+import os
+import select
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402  (shared plumbing, next to this file)
+try:
+    from gpro_control import hidpp  # noqa: E402  (bundled in helpers/gpro_control, MIT: see NOTICE)
+except ImportError:  # the bundled copy was deleted: only the commands that talk HID++ fail, with one clear JSON line (see main)
+    hidpp = None
+HidppError = hidpp.HidppError if hidpp else RuntimeError
+# commands that never touch HID++: they keep working without the bundled gpro-control module
+NO_HIDPP = ("icon", "load", "save", "migrate-units", "restart-appwatch", "prefs", "prefs-set", "newdev", "newdev-request",
+            "newdev-dismiss", "newdev-ignore", "newdev-unignore", "newdev-offer", "registry")
+
+F_REPORT_RATE = 0x8060
+
+# Every HID++ call this program (and the gpro_control helpers it uses) may make, as feature -> functions.
+# Anything else (firmware update 0x00C2/0x00C3, Easy-Switch 0x1814, reset, ...) is refused before it is sent.
+CALL_OK = {
+    0x0003: {0},                      # device info: read
+    0x0005: {0, 1},                   # device name: read
+    0x1000: {0}, 0x1001: {0},         # battery: read
+    0x1004: {0, 1},                   # unified battery: read
+    0x2201: {1, 2, 3},                # adjustable DPI: list, read, set
+    0x2202: {2, 5, 6},                # extended DPI: list, read, set
+    0x8060: {0, 1, 2},                # report rate: list, read, set
+    0x8100: set(range(0, 9)) | {12},  # onboard profiles: info, mode, profile, sector read/write, set current DPI index
+}
+_call = hidpp.Device.call if hidpp else None
+_request = hidpp.Device.request if hidpp else None
+_feature = hidpp.Device.feature if hidpp else None
+NEVER = (0x00C2, 0x00C3, 0x1814)  # firmware update, Easy-Switch: no entry above may ever name these
+assert not set(NEVER) & set(CALL_OK)
+
+
+def _blocked(feature_id, function):
+    return hidpp.HidppError("blocked: feature 0x%04X fn %s is not allowed" % (feature_id, function))
+
+
+def _guarded_call(self, feature_id, function, params=b""):
+    if function not in CALL_OK.get(feature_id, ()):
+        raise _blocked(feature_id, function)
+    self._in_call = True
+    try:
+        return _call(self, feature_id, function, params)
+    finally:
+        self._in_call = False
+
+
+def _guarded_feature(self, feature_id):
+    if feature_id not in CALL_OK:   # even the index lookup of a banned feature is refused
+        raise _blocked(feature_id, "lookup")
+    return _feature(self, feature_id)
+
+
+def _guarded_request(self, feature_index, function, params=b"", timeout=1.0):
+    # Raw frames only leave through call() (whitelisted) or the root feature lookup (index 0, fn 0).
+    if not getattr(self, "_in_call", False) and not (feature_index == 0 and function == 0):
+        raise _blocked(feature_index, function)
+    return _request(self, feature_index, function, params, timeout)
+
+
+if hidpp:
+    hidpp.Device.call = _guarded_call
+    hidpp.Device.feature = _guarded_feature
+    hidpp.Device.request = _guarded_request
+STATE_DIR = common.STATE_DIR
+STATE_FILE = os.path.join(STATE_DIR, "settings.json")
+RIGSET_UPSTREAM = "https://github.com/SirAllap/omarchy-rigset"  # the Rigset upstream repo: target of the "Request support" link
+
+DEFAULTS = {
+    "profiles": [
+        {"id": "desk", "name": "Desktop", "icon": "desk", "dpi": 1600, "rate": 1},
+        {"id": "game", "name": "Gaming", "icon": "game", "dpi": 800, "rate": 1},
+        {"id": "aim", "name": "Precision", "icon": "aim", "dpi": 400, "rate": 1},
+        {"id": "fast", "name": "Speed", "icon": "fast", "dpi": 3200, "rate": 1},
+    ],
+    "auto": True,
+    "autoProfile": "game",
+    "autoMatch": "",
+    "apps": [],
+    "after": {"mode": "previous", "wait": 3, "fsOnly": False},
+    "cur": 1,
+    "lastDev": "all",
+    "lastTab": 0,
+}
+
+# Marketing names and facts by Logitech product ID (wireless wpid / USB PID).
+# Names and IDs: read from the sysfs entries of own devices and from the public USB ID list (usb.ids).
+# Shape is only a drawing hint for the widget: egg = symmetric, 2 buttons on the left.
+MODELS = {
+    0x4093: "pxs", 0xC094: "pxs",
+    0xC09B: "sl2", 0x40AC: "sl2",
+    0x4079: "pro", 0xC088: "pro", 0xC085: "pro", 0xC08C: "pro",
+    0xC099: "g502x", 0xC098: "g502xw", 0x409F: "g502xw", 0x4099: "g502xp", 0xC095: "g502xp",
+    0x4074: "g305",
+    0x4070: "g703", 0xC087: "g703", 0x4086: "g703h", 0xC090: "g703h",
+    0x4067: "g903", 0xC086: "g903", 0x4087: "g903h", 0xC091: "g903h",
+}
+SPECS = {
+    "pxs": {"model": "PRO X SUPERLIGHT", "shape": "egg", "left": 2, "right": 0, "weight": 63, "sensor": "HERO 25K", "maxdpi": 25600, "link": "LIGHTSPEED"},
+    "sl2": {"model": "PRO X SUPERLIGHT 2", "shape": "egg", "left": 2, "right": 0, "weight": 60, "sensor": "HERO 2", "maxdpi": 44000, "link": "LIGHTSPEED"},
+    "pro": {"model": "PRO Wireless", "shape": "pro", "left": 2, "right": 2, "weight": 80, "sensor": "HERO 25K", "maxdpi": 25600, "link": "LIGHTSPEED"},
+    "g502x": {"model": "G502 X", "shape": "ergo", "left": 3, "right": 0, "weight": 89, "sensor": "HERO 25K", "maxdpi": 25600, "link": "WIRED"},
+    "g502xw": {"model": "G502 X LIGHTSPEED", "shape": "ergo", "left": 3, "right": 0, "weight": 102, "sensor": "HERO 25K", "maxdpi": 25600, "link": "LIGHTSPEED"},
+    "g502xp": {"model": "G502 X PLUS", "shape": "ergo", "left": 3, "right": 0, "weight": 106, "sensor": "HERO 25K", "maxdpi": 25600, "link": "LIGHTSPEED"},
+    "g305": {"model": "G305", "shape": "generic", "left": 2, "right": 0, "weight": 99, "sensor": "HERO", "maxdpi": 12000, "link": "LIGHTSPEED"},
+    "g703": {"model": "G703", "shape": "generic", "left": 2, "right": 2, "weight": 107, "sensor": "PMW3366", "maxdpi": 12000, "link": "LIGHTSPEED"},
+    "g703h": {"model": "G703 HERO", "shape": "generic", "left": 2, "right": 2, "weight": 107, "sensor": "HERO 16K", "maxdpi": 16000, "link": "LIGHTSPEED"},
+    "g903": {"model": "G903", "shape": "generic", "left": 2, "right": 2, "weight": 110, "sensor": "PMW3366", "maxdpi": 12000, "link": "LIGHTSPEED"},
+    "g903h": {"model": "G903 HERO", "shape": "generic", "left": 2, "right": 2, "weight": 110, "sensor": "HERO 25K", "maxdpi": 25600, "link": "LIGHTSPEED"},
+}
+F_DEVICE_INFO = 0x0003
+
+
+def model_info(dev):
+    """Model ids from HID++ feature 0x0003 fn0 (bytes 7..12 = three 16-bit PIDs)."""
+    try:
+        raw = bytes(dev.call(F_DEVICE_INFO, 0))
+    except hidpp.HidppError:
+        return None, None
+    pids = [int.from_bytes(raw[i:i + 2], "big") for i in (7, 9, 11) if len(raw) >= i + 2]
+    pids = [p for p in pids if p]
+    for p in pids:
+        key = MODELS.get(p)
+        if key:
+            return SPECS[key], pids[0]
+    return None, (pids[0] if pids else None)
+
+
+def out(obj):
+    common.out(obj)
+
+
+F_ONBOARD_PROFILES = 0x8100
+
+
+def gaming_mouse(dev):
+    """Only a mouse with onboard profiles (0x8100) is the one this program drives.
+
+    A receiver can also hold an MX Master or any other HID++ device: those have DPI too, and must never be read as
+    the PRO X (their DPI shown as its, a write landing on them).
+    Returns None (not False) when the device did not answer the feature question: a mouse that wakes up between the
+    probe and this question is "unknown", never "another device"."""
+    try:
+        return dev.feature(F_ONBOARD_PROFILES) is not None
+    except hidpp.HidppError:
+        return None
+
+
+def pick_mouse(devices):
+    for dev in devices:
+        if gaming_mouse(dev):
+            return dev
+    return None
+
+
+def open_mouse():
+    devices, denied = hidpp.open_devices()
+    chosen = pick_mouse(devices)
+    keep = chosen.fd if chosen else None
+    for fd in {d.fd for d in devices} - {keep}:
+        os.close(fd)
+    return chosen, denied
+
+
+def open_dev():
+    dev = None
+    for attempt in range(3):
+        try:
+            dev, _ = open_mouse()
+        except (hidpp.HidppError, OSError):
+            dev = None
+        if dev is not None:
+            break
+        time.sleep(0.25)
+    if dev is None:
+        # the receiver and the kernel's hidraw node stay when the mouse is switched off: nothing answered, so it is offline
+        out({"ok": False, "online": False, "error": "no mouse found", "code": "no_device"})
+        sys.exit(0)
+    return dev
+
+
+# ---------------------------------------------------------------- presence (watch)
+# A hidraw node or a receiver proves nothing: hid-logitech-dj keeps them while the mouse is switched off. The mouse is
+# present only while it answers an IRoot ping, or while the kernel (which reads the receiver's 0x41 connect/disconnect
+# notices) says so. Everything here only reads.
+WATCH_SWID = 0x0B   # not 0x0A (status/apply), 0x0D (logi-ctl), 0x01 (kernel): a reply is never taken by another process
+PING_T = 0.4
+
+
+def link_event(r):
+    """HID++ 1.0 connection notification (sub id 0x41) -> (device index, online), else None."""
+    if len(r) < 5 or r[0] not in (hidpp.REPORT_SHORT, hidpp.REPORT_LONG) or r[2] != 0x41:
+        return None
+    return r[1], not (r[4] & 0x40)
+
+
+def kernel_online(base="/sys/class/power_supply"):
+    """The kernel's own view of the paired gaming mouse (hidpp_battery_N/online, driven by 0x41): True / False / None (unknown)."""
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return None
+    for n in names:
+        if not n.startswith("hidpp_battery_"):
+            continue
+        try:
+            pid = int(os.path.basename(os.path.realpath(os.path.join(base, n, "device"))).split(":")[2].split(".")[0], 16)
+            if pid not in MODELS:
+                continue
+            with open(os.path.join(base, n, "online")) as f:
+                return f.read().strip() == "1"
+        except (OSError, ValueError, IndexError):
+            continue
+    return None
+
+
+class Watch:
+    """Decides, on a clock, whether the gaming mouse is on the air. All I/O is injected, so tests use a fake wire.
+
+    io.find()      -> (fd, idx) of a gaming mouse that answers, or None (probes only slots not rejected before)
+    io.ping(fd, idx) -> bool, one IRoot ping
+    io.kernel()    -> True / False / None
+    io.events(fd, timeout) -> [(idx, online)] 0x41 notices read within `timeout`
+    A disconnect notice (0x41, link-lost bit) or a False kernel flag ends presence at once (after one confirming ping).
+    A mouse that stops answering while the receiver still holds the link (kernel flag True, no disconnect notice) is
+    ASLEEP, not off: it stays present (`asleep` True) and is pinged once a second until it answers again. With no kernel
+    flag at all, two missed pings end presence. Off: a ping per second. On: the kernel and the notices are passive, so a ping only every 10 s
+    (a mouse that is pinged each second may never sleep); with no kernel flag, once a second."""
+
+    def __init__(self, io, perm=lambda: False):
+        self.io, self.perm = io, perm
+        self.online = None
+        self.asleep = False
+        self.target = None
+        self.next_ping = 0.0
+        self.misses = 0
+        self.kern_prev = None
+
+    def _set(self, online):
+        if online:
+            return self._sleep(False, True)
+        self.asleep = False
+        if online == self.online:
+            return None
+        self.online = online
+        return online
+
+    def _sleep(self, asleep, online=True):
+        """Present, asleep or awake. Returns True when anything changed (the emitted line carries both)."""
+        if online == self.online and asleep == self.asleep:
+            return None
+        self.online, self.asleep = online, asleep
+        return online
+
+    def step(self, now):
+        """One tick; returns True/False when the state changed, else None."""
+        kern = self.io.kernel()
+        edge = kern is True and self.kern_prev is not True   # the kernel just saw the mouse connect: look now, not at the next second
+        self.kern_prev = kern
+        if self.target is None:
+            if now >= self.next_ping or edge:
+                self.next_ping = now + 1.0
+                self.target = self.io.find()
+            if self.target is None:
+                if kern is True and self.online is not False and not self.perm():
+                    return self._sleep(True)      # the receiver holds the link, nothing answers: asleep, not gone
+                # no node can be opened: the permission rule is not set up. The PRO X is "there" only if the kernel says so.
+                return self._set(bool(kern) if self.perm() else False)
+            self.next_ping = now + (10.0 if kern is not None else 1.0)
+            self.misses = 0
+            return self._set(True)
+        fd, idx = self.target
+        for i, up in self.io.events(fd, 0.05):
+            if i == idx:
+                if not up:
+                    self.misses = 2
+                    return self._lose()
+                self.next_ping = now
+        due = now >= self.next_ping or (kern is False and self.online)
+        if due:
+            self.next_ping = now + (10.0 if (kern is not None and self.online) else 1.0)
+            if self.io.ping(fd, idx):
+                self.misses = 0
+                return self._set(True)
+            self.misses += 1
+            if kern is True:
+                self.next_ping = now + 1.0
+                return self._sleep(True)          # link kept, no notice: the mouse sleeps on the desk
+            if self.misses >= 2 or kern is False:
+                return self._lose()
+            self.next_ping = now
+        return None
+
+    def _lose(self):
+        self.target = None
+        self.next_ping = 0.0
+        return self._set(False)
+
+
+class WireIO:
+    """The real wire: receiver nodes, IRoot ping, 0x41 notices. Opens a node only to read and to ping."""
+
+    def __init__(self):
+        self.fds = {}
+        self.rejected = set()
+        self.sig = ()
+        self.denied = False
+
+    def kernel(self):
+        return kernel_online()
+
+    def perm(self):
+        return self.denied
+
+    def _probe(self, fd, idx, t):
+        p = hidpp._probe(fd, idx, t)
+        return bool(p and p[0] >= 2)
+
+    def find(self):
+        self.close()
+        self.denied = False
+        nodes = hidpp.find_hidpp_nodes()
+        sig = tuple(n.path for n in nodes)
+        if sig != self.sig:
+            self.sig = sig
+            self.rejected.clear()
+        for node in nodes:
+            try:
+                fd = os.open(node.path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+            except PermissionError:
+                self.denied = True
+                continue
+            except OSError:
+                continue
+            for idx in (hidpp.DIRECT_INDEX,) + tuple(hidpp.RECEIVER_SLOTS):
+                if (node.path, idx) in self.rejected or not self._probe(fd, idx, PING_T):
+                    continue
+                dev = hidpp.Device(node, fd, idx, None)
+                is_gaming = gaming_mouse(dev)
+                if is_gaming:
+                    self.fds[fd] = node.path
+                    return fd, idx
+                if is_gaming is False:
+                    self.rejected.add((node.path, idx))   # an MX Master or such: never asked again until the node list changes
+            os.close(fd)
+        return None
+
+    def ping(self, fd, idx):
+        return self._probe(fd, idx, PING_T)
+
+    def events(self, fd, timeout):
+        out = []
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if not select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+                break
+            try:
+                r = os.read(fd, 64)
+            except (BlockingIOError, OSError):
+                break
+            ev = link_event(r)
+            if ev:
+                out.append(ev)
+        return out
+
+    def close(self):
+        for fd in list(self.fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = {}
+
+
+def ping_once(io=None, clock=time.monotonic):
+    """One quick look, the same rule as the watcher: found and answered = online. Used when the panel opens."""
+    global PING_T
+    PING_T = 0.3
+    hidpp.SWID = WATCH_SWID
+    io = io or WireIO()
+    t0 = clock()
+    try:
+        found = io.find()
+        kern = io.kernel()
+        denied = bool(getattr(io, "denied", False))
+        asleep = found is None and kern is True
+        online = found is not None or asleep or (denied and bool(kern))   # link kept + silent = asleep, still there
+    finally:
+        if hasattr(io, "close"):
+            io.close()
+    return {"ok": True, "online": online, "asleep": bool(online and found is None and not denied), "perm": denied, "ms": int((clock() - t0) * 1000)}
+
+
+def watch(clock=time.monotonic, io=None, emit=None, sleep=time.sleep, stop=lambda: False):
+    hidpp.SWID = WATCH_SWID
+    io = io or WireIO()
+    emit = emit or (lambda o: print(json.dumps(o), flush=True))
+    w = Watch(io, perm=getattr(io, "perm", lambda: False))
+    while not stop():
+        try:
+            ch = w.step(clock())
+        except (OSError, hidpp.HidppError):
+            w.target = None
+            ch = w._set(False)
+        if ch is not None:
+            emit({"ok": True, "online": w.online, "asleep": bool(w.asleep), "perm": bool(getattr(io, "denied", False))})
+        sleep(0.1)
+
+
+def rates(dev):
+    try:
+        bits = dev.call(F_REPORT_RATE, 0)[0]
+        cur = dev.call(F_REPORT_RATE, 1)[0]
+    except hidpp.HidppError:
+        return [], 0
+    return [i + 1 for i in range(8) if bits & (1 << i)], cur
+
+
+def status():
+    dev = open_dev()
+    bat = dev.read_battery()
+    name = dev.read_name()
+    if "receiver" in name.lower():
+        name = dev.read_name()
+    spec, wpid = model_info(dev)
+    if spec:
+        name = spec["model"]
+    elif "receiver" in name.lower():
+        name = ""
+    res = {"ok": True, "online": True, "name": name[:40], "wireless": bool(getattr(dev, "wireless", False))}
+    if spec:
+        res["model"] = spec["model"]
+        res["spec"] = spec
+    if wpid:
+        res["wpid"] = "%04x" % wpid
+    if bat:
+        res["battery"] = bat.percent if bat.percent is not None else -1
+        res["status"] = bat.status
+    d = dev.read_dpi()
+    if d:
+        res.update(dpi=d.current, min=d.minimum, max=d.maximum, step=d.step, onboard=bool(d.onboard))
+    res["rates"], res["rate"] = rates(dev)
+    out(res)
+
+
+# ---------------------------------------------------------------- onboard buttons
+# Onboard profile memory (feature 0x8100). Sector layout, CRC-16/CCITT-FALSE over
+# the first sector_size-2 bytes (big-endian at the end) and the write sequence
+# (fn6 start, fn7 16-byte chunks, fn8 end) follow the public HID++ 2.0 onboard-profiles layout (see NOTICE).
+# Every write is preceded by a byte-exact backup, read back and compared; on any
+# mismatch the original sector is written back.
+F_ONBOARD = 0x8100
+BTN_OFFSET = 32          # 16 entries x 4 bytes in a profile sector
+MOUSE_BUTTONS = {"left": 0x0001, "right": 0x0002, "middle": 0x0004, "back": 0x0008, "forward": 0x0010}
+BACKUP_DIR = STATE_DIR
+
+
+def crc16(data):
+    c = 0xFFFF
+    for x in data:
+        c ^= x << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x1021) & 0xFFFF if c & 0x8000 else (c << 1) & 0xFFFF
+    return c
+
+
+def ob_info(dev):
+    d = b""
+    for _ in range(4):
+        d = bytes(dev.call(F_ONBOARD, 0))
+        if d[6:9] != b"\0\0\0":
+            break
+        time.sleep(0.3)
+    if d[6] == 0 or d[6] > 32 or int.from_bytes(d[7:9], "big") < 32:
+        raise hidpp.HidppError("onboard description not readable")
+    return {"count": d[3], "buttons": d[5], "sectors": d[6], "size": int.from_bytes(d[7:9], "big")}
+
+
+def ob_read(dev, sector, size):
+    data = b""
+    off = 0
+    while off < size:
+        o = min(off, size - 16)
+        chunk = bytes(dev.call(F_ONBOARD, 5, bytes([sector >> 8, sector & 255, o >> 8, o & 255])))[:16]
+        data += chunk if off + 16 <= size else chunk[16 - (size - off):]
+        off += 16
+    return data
+
+
+def ob_write(dev, sector, size, data):
+    if len(data) != size:
+        raise ValueError("bad sector length")
+    body = bytearray(data[:-2])
+    body += crc16(bytes(body)).to_bytes(2, "big")
+    buf = bytes(body).ljust(((size + 15) // 16) * 16, b"\xff")
+    dev.call(F_ONBOARD, 6, bytes([sector >> 8, sector & 255, 0, 0, size >> 8, size & 255]))
+    for i in range(0, len(buf), 16):
+        dev.call(F_ONBOARD, 7, buf[i:i + 16])
+    dev.call(F_ONBOARD, 8)
+    return bytes(body)
+
+
+def ob_backup(dev):
+    info = ob_info(dev)
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    blob = b"".join(ob_read(dev, s, info["size"]) for s in range(info["sectors"]))
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(BACKUP_DIR, "onboard-backup-%s.bin" % stamp)
+    with open(path, "wb") as f:
+        f.write(blob)
+    with open(path[:-4] + ".json", "w") as f:
+        json.dump(info, f)
+    return path, info, blob
+
+
+def onboard_backup():
+    dev = open_dev()
+    path, info, blob = ob_backup(dev)
+    out({"ok": True, "file": path, "bytes": len(blob), **info})
+
+
+def original_path():
+    try:
+        with open(os.path.join(STATE_DIR, "original.txt")) as f:
+            p = f.read().strip()
+        return p if p.startswith(STATE_DIR) and os.path.exists(p) else None
+    except OSError:
+        return None
+
+
+def ensure_original(dev):
+    """The first write ever: pin a byte-exact backup of every sector as the original."""
+    if original_path():
+        return original_path()
+    info = ob_info(dev)
+    size = info["size"]
+    live = b"".join(ob_read(dev, s, size) for s in range(info["sectors"]))
+    prior = sorted(f for f in os.listdir(STATE_DIR) if f.startswith("onboard-backup-") and f.endswith(".bin")) if os.path.isdir(STATE_DIR) else []
+    path = None
+    if prior:
+        first = os.path.join(STATE_DIR, prior[0])
+        with open(first, "rb") as f:
+            if f.read() == live and os.path.exists(first[:-4] + ".json"):
+                path = first
+    if path is None:
+        path, _, _ = ob_backup(dev)
+    with open(os.path.join(STATE_DIR, "original.txt"), "w") as f:
+        f.write(path)
+    return path
+
+
+def onboard_restore(path=None):
+    dev = open_dev()
+    path = path or original_path()
+    if not path or not path.startswith(STATE_DIR):
+        out({"ok": False, "error": "no backup"})
+        return
+    with open(path, "rb") as f:
+        blob = f.read()
+    with open(path[:-4] + ".json") as f:
+        info = json.load(f)
+    size = info["size"]
+    bad = []
+    wrote = 0
+    for s in range(info["sectors"]):
+        want = blob[s * size:(s + 1) * size]
+        # an unused sector is all 0xFF; the mouse rewrites its 2 CRC bytes itself, so only the body counts
+        erased = want[:-2] == b"\xff" * (size - 2)
+        if (ob_read(dev, s, size)[:-2] == want[:-2]) if erased else (ob_read(dev, s, size) == want):
+            continue
+        ob_write(dev, s, size, want)
+        wrote += 1
+        # flash settles after a write: read back a few times before calling it a mismatch
+        for _ in range(8):
+            time.sleep(0.15)
+            if (ob_read(dev, s, size)[:-2] == want[:-2]) if erased else (ob_read(dev, s, size) == want):
+                break
+        else:
+            bad.append(s)
+    out({"ok": not bad, "mismatch": bad, "wrote": wrote})
+
+
+def decode_button(b):
+    if b[0] == 0x80 and b[1] == 0x01:
+        m = int.from_bytes(b[2:4], "big")
+        for n, v in MOUSE_BUTTONS.items():
+            if v == m:
+                return {"kind": "mouse", "name": n}
+    if b[0] == 0x80 and b[1] == 0x02:
+        return {"kind": "key", "mod": b[2], "key": b[3]}
+    if b[0] == 0x80 and b[1] == 0x03:
+        return {"kind": "media", "code": int.from_bytes(b[2:4], "big")}
+    return {"kind": "other", "raw": b.hex()}
+
+
+def parse_slot(d):
+    return {
+        "rate": d[0], "stage": d[1], "shift": d[2],
+        "dpi": [int.from_bytes(d[3 + 2 * i:5 + 2 * i], "little") for i in range(5)],
+        "buttons": [dict(decode_button(d[BTN_OFFSET + 4 * i:BTN_OFFSET + 4 * i + 4]), raw=d[BTN_OFFSET + 4 * i:BTN_OFFSET + 4 * i + 4].hex()) for i in range(5)],
+        "crc": crc16(d[:-2]) == int.from_bytes(d[-2:], "big"),
+    }
+
+
+def onboard_read():
+    dev = open_dev()
+    info = ob_info(dev)
+    slots = [parse_slot(ob_read(dev, s + 1, info["size"])) for s in range(min(5, info["count"]))]
+    mode = bytes(dev.call(F_ONBOARD, 2))
+    cur = bytes(dev.call(F_ONBOARD, 4))
+    out({"ok": True, "info": info, "slots": slots, "mode": mode[0], "current": cur[:2].hex(), "original": bool(original_path())})
+
+
+def safe_write(dev, sector, size, new, original):
+    orig = ob_read(dev, sector, size)
+    if crc16(orig[:-2]) != int.from_bytes(orig[-2:], "big"):
+        return {"ok": False, "error": "sector CRC invalid before write", "backup": original}
+    want = ob_write(dev, sector, size, bytes(new))
+    settled = False
+    for _ in range(8):
+        time.sleep(0.15)
+        if ob_read(dev, sector, size) == want:
+            settled = True
+            break
+    if not settled:
+        ob_write(dev, sector, size, orig)
+        return {"ok": False, "error": "read-back mismatch", "restored": ob_read(dev, sector, size) == orig, "backup": original}
+    return {"ok": True}
+
+
+def onboard_select(slot, stage=None):
+    """Select profile slot (0-based) and run it. A slot the directory marks disabled is enabled first."""
+    dev = open_dev()
+    info = ob_info(dev)
+    size = info["size"]
+    d = bytearray(ob_read(dev, 0, size))
+    if d[4 * slot + 2] != 1:
+        original = ensure_original(dev)
+        d[4 * slot + 2] = 1
+        r = safe_write(dev, 0, size, d, original)
+        if not r["ok"]:
+            out(r)
+            return
+    dev.set_onboard_mode(True)
+    dev.call(F_ONBOARD, 3, bytes([0, slot + 1]))
+    if stage is not None:
+        # a changed default stage does not move the DPI index the mouse runs on: set it (the status read-back proves it)
+        try:
+            dev.call(F_ONBOARD, 12, bytes([max(0, min(4, int(stage)))]))
+        except (HidppError, OSError, ValueError):
+            pass  # best effort: the read-back below reports the DPI index the mouse really runs on
+    cur = bytes(dev.call(F_ONBOARD, 4))
+    out({"ok": cur[1] == slot + 1, "current": cur[:2].hex()})
+
+
+def encode_button(b):
+    """One button entry (4 bytes) from {kind: mouse|key|media} or {raw: hex}; None when it is not one of those."""
+    kind = b.get("kind")
+    if kind == "mouse" and b.get("name") in MOUSE_BUTTONS:
+        return bytes([0x80, 0x01]) + MOUSE_BUTTONS[b["name"]].to_bytes(2, "big")
+    if kind == "key":
+        return bytes([0x80, 0x02, int(b["mod"]) & 255, int(b["key"]) & 255])
+    if kind == "media":
+        return bytes([0x80, 0x03]) + (int(b["code"]) & 0xFFFF).to_bytes(2, "big")
+    raw = b.get("raw")
+    if isinstance(raw, str) and len(raw) == 8:
+        try:
+            return bytes.fromhex(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def slot_write(dev, req):
+    """Change one onboard slot: DPI stage value, default stage, report rate, one button.
+    A game's own slot is built in one write: "dpis" (all five stages), "stage", "rate" and "buttons" (a list of entries)."""
+    slot = int(req["slot"])
+    if not 0 <= slot < 5:
+        return {"ok": False, "error": "bad slot"}
+    original = ensure_original(dev)
+    info = ob_info(dev)
+    size = info["size"]
+    sector = slot + 1
+    orig = ob_read(dev, sector, size)
+    if crc16(orig[:-2]) != int.from_bytes(orig[-2:], "big"):
+        return {"ok": False, "error": "sector CRC invalid before write", "backup": original}
+    new = bytearray(orig)
+    if "stage" in req:
+        new[1] = max(0, min(4, int(req["stage"])))
+    if "dpis" in req:
+        vals = [max(100, min(25600, int(v) // 50 * 50)) for v in req["dpis"]]
+        if len(vals) != 5:
+            return {"ok": False, "error": "need five DPI stages"}
+        for i, v in enumerate(vals):
+            new[3 + 2 * i:5 + 2 * i] = v.to_bytes(2, "little")
+    if "dpi" in req:
+        v = max(100, min(25600, int(req["dpi"]) // 50 * 50))
+        i = int(req.get("stageIndex", new[1]))
+        new[3 + 2 * i:5 + 2 * i] = v.to_bytes(2, "little")
+    if "rate" in req and int(req["rate"]) in (1, 2, 4, 8):
+        new[0] = int(req["rate"])
+    for b in ([req["button"]] if "button" in req else []) + list(req.get("buttons", [])):
+        ent = encode_button(b)
+        if ent is None or not 0 <= int(b["index"]) < 5:
+            return {"ok": False, "error": "action not supported"}
+        o = BTN_OFFSET + 4 * int(b["index"])
+        new[o:o + 4] = ent
+    want = ob_write(dev, sector, size, bytes(new))
+    got = ob_read(dev, sector, size)
+    if got != want:
+        ob_write(dev, sector, size, orig)
+        return {"ok": False, "error": "read-back mismatch", "restored": ob_read(dev, sector, size) == orig, "backup": original}
+    return {"ok": True, "slot": slot, "backup": original, "parsed": parse_slot(got)}
+
+
+def onboard_slot(raw):
+    dev = open_dev()
+    out(slot_write(dev, json.loads(raw)))
+
+
+def onboard_apply(slot, dpi=None, rate=None, stage=None):
+    """Run profile slot N: write its DPI/rate when given and different, then select it. One HID conversation.
+    dpi/rate None = select only, never write the slot (used when host-mode overrides may be live)."""
+    dev = open_dev()
+    info = ob_info(dev)
+    cur = parse_slot(ob_read(dev, slot + 1, info["size"]))
+    req = {"slot": slot}
+    if dpi is not None and cur["dpi"][cur["stage"]] != dpi:
+        req["dpi"] = dpi
+    if rate is not None and cur["rate"] != rate:
+        req["rate"] = rate
+    if len(req) > 1:
+        r = slot_write(dev, req)
+        if not r.get("ok"):
+            out(r)
+            return
+    onboard_select(slot, stage)
+
+
+def perm():
+    state = "none"
+    try:
+        for n in sorted(os.listdir("/sys/class/hidraw")):
+            try:
+                with open("/sys/class/hidraw/%s/device/uevent" % n) as f:
+                    if "046D" not in f.read().upper():
+                        continue
+            except OSError:
+                continue
+            ok = os.access("/dev/" + n, os.R_OK | os.W_OK)
+            if ok:
+                state = "ok"
+                break
+            state = "denied"
+    except OSError:
+        pass
+    out({"ok": True, "perm": state, "rule": "/etc/udev/rules.d/61-sirallap-rigset-prox.rules"})
+
+
+def onboard_button(slot, index, name):
+    """Point one button of one onboard profile slot at a mouse function."""
+    if name not in MOUSE_BUTTONS:
+        out({"ok": False, "error": "unknown action"})
+        return
+    dev = open_dev()
+    path, info, blob = ob_backup(dev)
+    size = info["size"]
+    sector = slot + 1  # profile N lives in sector N+1 (sector 0 is the directory)
+    orig = blob[sector * size:(sector + 1) * size]
+    if crc16(orig[:-2]) != int.from_bytes(orig[-2:], "big"):
+        out({"ok": False, "error": "sector CRC invalid before write", "backup": path})
+        return
+    new = bytearray(orig)
+    o = BTN_OFFSET + 4 * index
+    new[o:o + 4] = bytes([0x80, 0x01]) + MOUSE_BUTTONS[name].to_bytes(2, "big")
+    want = ob_write(dev, sector, size, bytes(new))
+    got = ob_read(dev, sector, size)
+    if got != want:
+        ob_write(dev, sector, size, orig)
+        restored = ob_read(dev, sector, size) == orig
+        out({"ok": False, "error": "read-back mismatch", "restored": restored, "backup": path})
+        return
+    out({"ok": True, "backup": path, "slot": slot, "button": index, "action": name})
+
+
+def apply(args):
+    dev = open_dev()
+    dpi = rate = None
+    it = iter(args)
+    for a in it:
+        if a == "--dpi":
+            dpi = int(next(it))
+        elif a == "--rate":
+            rate = int(next(it))
+    if dev.onboard_mode():
+        dev.set_onboard_mode(False)
+    if dpi is not None:
+        d = dev.read_dpi()
+        dev.set_dpi(d.snap(max(1, dpi)) if d else dpi)
+    if rate is not None:
+        allowed, _ = rates(dev)
+        if rate in allowed:
+            dev.call(F_REPORT_RATE, 2, bytes([rate]))
+    status()
+
+
+def clean(data):
+    s = dict(DEFAULTS)
+    if isinstance(data, dict):
+        profs = []
+        for p in data.get("profiles", [])[:8]:
+            if not isinstance(p, dict):
+                continue
+            try:
+              profs.append({
+                "id": str(p.get("id", ""))[:16] or "p%d" % len(profs),
+                "name": str(p.get("name", ""))[:20] or "Profile",
+                "icon": str(p.get("icon", "desk"))[:8],
+                "dpi": max(100, min(25600, int(p.get("dpi", 800)))),
+                "rate": int(p.get("rate", 1)) if int(p.get("rate", 1)) in (1, 2, 4, 8) else 1,
+              })
+            except (ValueError, TypeError):
+                continue
+        if profs:
+            s["profiles"] = profs
+        s["auto"] = bool(data.get("auto", s["auto"]))
+        s["autoProfile"] = str(data.get("autoProfile", s["autoProfile"]))[:16]
+        s["autoMatch"] = str(data.get("autoMatch", s["autoMatch"]))[:60]
+        apps = data.get("apps")
+        if isinstance(apps, list):
+            keep = []
+            for a in apps[:24]:
+                if not isinstance(a, dict) or not str(a.get("match", "")).strip():
+                    continue
+                def num(v):
+                    try:
+                        return int(v or 0)
+                    except (ValueError, TypeError):
+                        return 0
+                od = num(a.get("dpi"))
+                orate = num(a.get("rate"))
+                # clamp, never zero a bad value: dpi to 100..25600 step 50, rate to the nearest of 125/250/500/1000
+                od = 0 if od <= 0 else max(100, min(25600, int(round(od / 50.0)) * 50))
+                orate = 0 if orate <= 0 else min((125, 250, 500, 1000), key=lambda x: abs(x - orate))
+                try:
+                    keep.append({"name": str(a.get("name", ""))[:40] or str(a["match"])[:40],
+                                 "match": str(a["match"])[:60], "cls": str(a.get("cls", ""))[:80],
+                                 "by": a.get("by") if a.get("by") in ("title", "class") else "",
+                                 "icon": str(a.get("icon", ""))[:200] if str(a.get("icon", "")).startswith("/") else "",
+                                 "enabled": bool(a.get("enabled", True)), "dpi": od, "rate": orate, "slot": 4})
+                    if "profile" in a:   # an old rule: kept as it was so the app can copy it once into its own full profile
+                        keep[-1]["profile"] = max(0, min(3, int(a.get("profile", 1))))
+                        keep[-1]["cfg"] = clean_rule_cfg(a.get("cfg"))
+                    else:
+                        keep[-1]["cfg"] = full_rule_cfg(a.get("cfg"))
+                except (ValueError, TypeError):
+                    continue
+            s["apps"] = keep
+        af = data.get("after")
+        if isinstance(af, dict):
+            try:
+                s["after"] = {"mode": af.get("mode") if af.get("mode") in ("previous", "stay", "desktop") else "previous",
+                              "wait": int(af.get("wait", 3)) if int(af.get("wait", 3)) in (0, 1, 3, 5) else 3,
+                              "fsOnly": bool(af.get("fsOnly", False))}
+            except (ValueError, TypeError):
+                pass
+        try:
+            s["cur"] = max(-1, min(3, int(data.get("cur", s["cur"]))))
+        except (ValueError, TypeError):
+            pass
+        s["lastDev"] = re.sub(r"[^a-z0-9-]+", "", str(data.get("lastDev", "all")).lower())[:40] or "all"
+        try:
+            s["lastTab"] = max(0, min(3, int(data.get("lastTab", 0))))
+        except (ValueError, TypeError):
+            pass
+        prev = data.get("autoPrev")
+        if isinstance(prev, dict):
+            try:
+                s["autoPrev"] = {"dpi": max(100, min(25600, int(prev.get("dpi", 0)))),
+                                 "rate": int(prev.get("rate", 1)) if int(prev.get("rate", 1)) in (1, 2, 4, 8) else 1,
+                                 "onboard": bool(prev.get("onboard", False)),
+                                 "prof": max(-1, min(3, int(prev.get("prof", -1))))}
+            except (ValueError, TypeError):
+                pass
+    return s
+
+
+def clean_rule_cfg(c):
+    """What an old rule stored on top of its base profile (read only to migrate it once): {dpi: [5]|None, stage, rate, buttons}."""
+    out = {"dpi": None, "stage": -1, "rate": 0, "buttons": {}}
+    if not isinstance(c, dict):
+        return out
+    try:
+        d = c.get("dpi")
+        if isinstance(d, list) and len(d) == 5:
+            out["dpi"] = [max(100, min(25600, int(round(int(v) / 50.0)) * 50)) for v in d]
+        if int(c.get("stage", -1)) in range(5):
+            out["stage"] = int(c["stage"])
+        if int(c.get("rate", 0)) in (1, 2, 4, 8):
+            out["rate"] = int(c["rate"])
+    except (ValueError, TypeError):
+        pass
+    bs = c.get("buttons")
+    if isinstance(bs, dict):
+        for k, b in bs.items():
+            try:
+                if int(k) in range(5) and isinstance(b, dict) and b.get("kind") in ("mouse", "key", "media"):
+                    keep = {"kind": b["kind"]}
+                    if b["kind"] == "mouse" and b.get("name") in MOUSE_BUTTONS:
+                        keep["name"] = b["name"]
+                    elif b["kind"] == "key":
+                        keep.update(mod=int(b.get("mod", 0)) & 255, key=int(b.get("key", 0)) & 255)
+                    elif b["kind"] == "media":
+                        keep["code"] = int(b.get("code", 0)) & 0xFFFF
+                    else:
+                        continue
+                    out["buttons"][str(int(k))] = keep
+            except (ValueError, TypeError):
+                continue
+    return out
+
+
+FACTORY_BUTTONS = {str(i): {"kind": "mouse", "name": n} for i, n in enumerate(("left", "right", "middle", "back", "forward"))}
+
+
+def full_rule_cfg(c):
+    """An app profile owns everything: five DPI stages, default stage, report rate and five buttons. New: One DPI 800, 1000 Hz, factory buttons."""
+    c = clean_rule_cfg(c)
+    return {"dpi": c["dpi"] or [800] * 5, "stage": max(0, c["stage"]), "rate": c["rate"] or 1,
+            "buttons": {k: c["buttons"].get(k, FACTORY_BUTTONS[k]) for k in FACTORY_BUTTONS}}
+
+
+def load():
+    try:
+        with open(STATE_FILE) as f:
+            out(clean(json.load(f)))
+    except (OSError, ValueError):
+        out(clean(None))
+
+
+def save(raw):
+    s = clean(json.loads(raw))
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2)
+    os.replace(tmp, STATE_FILE)
+    out(s)
+
+
+# ---------------------------------------------------------------- app icons
+# rigset-ctl icon <class> <pid> <title>: resolve an app icon to a cached PNG. Touches no HID device.
+# Reads only: .desktop files, icon themes, /proc, PE resources, Steam librarycache. Never runs anything
+# from a game dir (the only subprocess is /usr/bin/magick on a file we wrote into the cache).
+import re
+import shutil
+import struct
+import subprocess
+
+ICON_DIR = os.path.join(common.CACHE_DIR, "icons")
+MAGICK = "/usr/bin/magick"
+APP_DIRS = ["~/.local/share/applications", "/usr/share/applications",
+            "~/.local/share/flatpak/exports/share/applications", "/var/lib/flatpak/exports/share/applications"]
+ICON_ROOTS = ["~/.local/share/icons", "~/.icons", "/usr/share/icons"]
+MAX_DESKTOP = 64 * 1024
+MAX_RES = 8 * 1024 * 1024
+NOT_GAME_EXE = {"explorer", "services", "wineboot", "winedevice", "plugplay", "svchost", "rpcss", "conhost",
+                "start", "steam", "tabtip", "cmd", "rundll32", "wine", "wine64", "wineserver", "reaper",
+                "proton", "steamwebhelper", "winemenubuilder", "crashreportclient"}
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def icon_key(cls, title):
+    base = title if re.match(r"^steam_(proton|app)", cls, re.I) and title else cls
+    return re.sub(r"[^a-z0-9._-]+", "_", base.lower().strip())[:80].strip("._") or "app"
+
+
+def magick(args):
+    try:
+        r = subprocess.run([MAGICK] + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15, cwd=ICON_DIR)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def finish(src, dest, fmt=None, square=False):
+    """put src into dest as a PNG of at most 256 px; PNGs up to 256 are copied as they are"""
+    if fmt == "png" and not square:
+        try:
+            with open(src, "rb") as f:
+                head = f.read(32)
+            if head[:8] == PNG_SIG:
+                w, h = struct.unpack(">II", head[16:24])
+                if w <= 256 and h <= 256:
+                    shutil.copyfile(src, dest)
+                    return True
+        except OSError:
+            return False
+    tmp = dest + ".part.png"
+    pre = (fmt + ":") if fmt else ""
+    args = ["-background", "none", pre + src, "-resize", "256x256^" if square else "256x256>"]
+    if square:
+        args += ["-gravity", "center", "-extent", "256x256"]
+    if magick(args + ["png:" + tmp]) and os.path.getsize(tmp) > 0:
+        os.replace(tmp, dest)
+        return True
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    return False
+
+
+# ---- 1. .desktop
+def desktop_icon_name(cls):
+    want = cls.lower()
+    for d in APP_DIRS:
+        d = os.path.expanduser(d)
+        try:
+            names = sorted(os.listdir(d))[:4000]
+        except OSError:
+            continue
+        for n in names:
+            if not n.endswith(".desktop"):
+                continue
+            p = os.path.join(d, n)
+            wm = icon = None
+            try:
+                if os.path.getsize(p) > MAX_DESKTOP:
+                    continue
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    inside = False
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("["):
+                            inside = line == "[Desktop Entry]"
+                        elif inside and line.startswith("StartupWMClass="):
+                            wm = line.split("=", 1)[1].strip()
+                        elif inside and line.startswith("Icon=") and icon is None:
+                            icon = line.split("=", 1)[1].strip()
+            except OSError:
+                continue
+            if icon and (n[:-8].lower() == want or (wm and wm.lower() == want)):
+                return icon
+    return None
+
+
+def theme_names():
+    cur = None
+    for p in ("~/.config/gtk-3.0/settings.ini", "~/.config/gtk-4.0/settings.ini"):
+        try:
+            with open(os.path.expanduser(p)) as f:
+                for line in f:
+                    if line.strip().startswith("gtk-icon-theme-name"):
+                        cur = line.split("=", 1)[1].strip()
+        except OSError:
+            pass
+        if cur:
+            break
+    if not cur:
+        try:
+            r = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "icon-theme"],
+                               capture_output=True, text=True, timeout=2)
+            cur = r.stdout.strip().strip("'") or None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return [t for t in (cur, "hicolor") if t]
+
+
+def find_themed(name):
+    """best file for an icon name: PNG 128-256, then SVG, then any PNG (largest below, else smallest above)"""
+    if os.path.isabs(name):
+        return (name, "svg" if name.endswith(".svg") else "png") if os.path.isfile(name) else None
+    cands = []
+    for t in theme_names():
+        for root in ICON_ROOTS:
+            base = os.path.join(os.path.expanduser(root), t)
+            try:
+                dirs = os.listdir(base)[:200]
+            except OSError:
+                continue
+            for sd in dirs:
+                m = re.match(r"^(\d+)(?:x\d+)?(?:@\d+x)?$", sd)
+                for sub in (os.path.join(sd, "apps"), os.path.join("apps", sd)):
+                    for ext in ("png", "svg"):
+                        p = os.path.join(base, sub, name + "." + ext)
+                        if os.path.isfile(p):
+                            if ext == "svg":
+                                cands.append((1, 0, p, ext))
+                            elif m:
+                                cands.append((0, int(m.group(1)), p, ext))
+        if cands:
+            break
+    for root in ("/usr/share/pixmaps",):
+        for ext in ("png", "svg"):
+            p = os.path.join(root, name + "." + ext)
+            if os.path.isfile(p):
+                cands.append((3, 0, p, ext))
+    inr = [c for c in cands if c[0] == 0 and 128 <= c[1] <= 256]
+    if inr:
+        c = max(inr, key=lambda c: c[1])
+        return c[2], c[3]
+    svg = [c for c in cands if c[0] == 1]
+    if svg:
+        return svg[0][2], "svg"
+    png = [c for c in cands if c[0] == 0]
+    if png:
+        below = [c for c in png if c[1] < 128]
+        c = max(below, key=lambda c: c[1]) if below else min(png, key=lambda c: c[1])
+        return c[2], c[3]
+    if cands:
+        return cands[0][2], cands[0][3]
+    return None
+
+
+def icon_from_desktop(cls, dest):
+    name = desktop_icon_name(cls)
+    hit = find_themed(name) if name else None
+    return bool(hit) and finish(hit[0], dest, hit[1])
+
+
+# ---- 2. Proton/Wine: PE resources
+class PE:
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        self.size = os.fstat(self.f.fileno()).st_size
+        h = self.read_at(0, 64)
+        if h[:2] != b"MZ":
+            raise ValueError("not MZ")
+        pe = struct.unpack_from("<I", h, 0x3C)[0]
+        if pe > 1 << 20:
+            raise ValueError("bad e_lfanew")
+        c = self.read_at(pe, 24)
+        if c[:4] != b"PE\0\0":
+            raise ValueError("not PE")
+        nsec, optsize = struct.unpack_from("<H", c, 6)[0], struct.unpack_from("<H", c, 20)[0]
+        if not 0 < nsec <= 96 or optsize > 1024:
+            raise ValueError("bad headers")
+        opt = self.read_at(pe + 24, optsize)
+        dd = {0x10B: 96, 0x20B: 112}.get(struct.unpack_from("<H", opt, 0)[0])
+        if dd is None or optsize < dd + 24:
+            raise ValueError("no resource dir")
+        self.res_rva, self.res_size = struct.unpack_from("<II", opt, dd + 16)
+        st = self.read_at(pe + 24 + optsize, nsec * 40)
+        self.secs = []
+        for i in range(nsec):
+            vsize, va, rawsize, rawptr = struct.unpack_from("<IIII", st, i * 40 + 8)
+            self.secs.append((va, max(vsize, rawsize), rawptr))
+        if not self.res_rva:
+            raise ValueError("no resources")
+
+    def read_at(self, off, n):
+        if off < 0 or n < 0 or n > MAX_RES or off + n > self.size:
+            raise ValueError("out of range")
+        self.f.seek(off)
+        return self.f.read(n)
+
+    def rva(self, rva, n):
+        for va, sz, raw in self.secs:
+            if va <= rva < va + sz:
+                return self.read_at(raw + rva - va, n)
+        raise ValueError("rva unmapped")
+
+    def entries(self, off):
+        """directory at off (relative to the resource root): [(id or None, target offset, is_dir)]"""
+        hd = self.rva(self.res_rva + off, 16)
+        n = struct.unpack_from("<H", hd, 12)[0] + struct.unpack_from("<H", hd, 14)[0]
+        if n > 512:
+            raise ValueError("too many entries")
+        raw = self.rva(self.res_rva + off + 16, n * 8)
+        out = []
+        for i in range(n):
+            nid, tgt = struct.unpack_from("<II", raw, i * 8)
+            out.append((None if nid & 0x80000000 else nid, tgt & 0x7FFFFFFF, bool(tgt & 0x80000000)))
+        return out
+
+    def leaf(self, off, is_dir):
+        """follow subdirs (name, language) down to the data entry; returns its bytes"""
+        for _ in range(3):
+            if not is_dir:
+                break
+            ents = self.entries(off)
+            if not ents:
+                return None
+            _, off, is_dir = ents[0]
+        if is_dir:
+            return None
+        rva, size = struct.unpack_from("<II", self.rva(self.res_rva + off, 16), 0)
+        if size > MAX_RES:
+            return None
+        return self.rva(rva, size)
+
+    def by_type(self, typ):
+        for tid, tgt, isd in self.entries(0):
+            if tid == typ and isd:
+                return self.entries(tgt)
+        return []
+
+    def close(self):
+        self.f.close()
+
+
+def exe_icon(path, dest):
+    try:
+        pe = PE(path)
+    except (OSError, ValueError, struct.error):
+        return False
+    try:
+        icons = {tid: (tgt, isd) for tid, tgt, isd in pe.by_type(3)}
+        for _, gt, gd in pe.by_type(14)[:3]:
+            grp = pe.leaf(gt, gd)
+            if not grp or len(grp) < 6:
+                continue
+            count = struct.unpack_from("<H", grp, 4)[0]
+            ents = []
+            for i in range(min(count, 64)):
+                if 6 + i * 14 + 14 > len(grp):
+                    break
+                w, h, _cc, _r, planes, bits, _sz, iid = struct.unpack_from("<BBBBHHIH", grp, 6 + i * 14)
+                ents.append(((w or 256) * (h or 256), bits, w, h, planes, iid))
+            for area, bits, w, h, planes, iid in sorted(ents, reverse=True)[:3]:
+                if iid not in icons:
+                    continue
+                data = pe.leaf(*icons[iid])
+                if not data:
+                    continue
+                tmp = dest + ".part"
+                if data[:8] == PNG_SIG:
+                    with open(tmp, "wb") as f:
+                        f.write(data)
+                    ok = finish(tmp, dest, "png")
+                else:
+                    ico = struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", w, h, 0, 0, planes, bits, len(data), 22) + data
+                    with open(tmp, "wb") as f:
+                        f.write(ico)
+                    ok = finish(tmp, dest, "ico")
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                if ok:
+                    return True
+    except (OSError, ValueError, struct.error):
+        pass
+    finally:
+        pe.close()
+    return False
+
+
+def proc_read(pid, name, limit=65536):
+    try:
+        with open("/proc/%d/%s" % (pid, name), "rb") as f:
+            return f.read(limit)
+    except OSError:
+        return b""
+
+
+def descendants(pid, cap=200):
+    kids = {}
+    try:
+        names = [n for n in os.listdir("/proc") if n.isdigit()][:6000]
+    except OSError:
+        return [pid]
+    for n in names:
+        s = proc_read(int(n), "stat", 1024)
+        try:
+            ppid = int(s[s.rindex(b")") + 2:].split()[1])
+        except (ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(n))
+    out, queue = [], [pid]
+    while queue and len(out) < cap:
+        p = queue.pop(0)
+        if p in out:
+            continue
+        out.append(p)
+        queue += kids.get(p, [])
+    return out
+
+
+def proc_env(pid):
+    env = {}
+    for kv in proc_read(pid, "environ", 262144).split(b"\0"):
+        k, _, v = kv.partition(b"=")
+        if k in (b"WINEPREFIX", b"STEAM_COMPAT_DATA_PATH", b"SteamAppId", b"SteamGameId"):
+            env[k.decode()] = v.decode("utf-8", "replace")
+    return env
+
+
+def to_host_path(arg, pid, env):
+    a = arg.replace("\\", "/") if re.match(r"^[A-Za-z]:[\\/]", arg) else arg
+    m = re.match(r"^([A-Za-z]):/(.*)$", a)
+    if m:
+        if m.group(1).lower() == "z":
+            a = "/" + m.group(2)
+        elif m.group(1).lower() == "c":
+            pfx = env.get("WINEPREFIX") or (os.path.join(env["STEAM_COMPAT_DATA_PATH"], "pfx") if env.get("STEAM_COMPAT_DATA_PATH") else "")
+            if not pfx:
+                return None
+            a = os.path.join(pfx, "drive_c", m.group(2))
+        else:
+            return None
+    elif not os.path.isabs(a):
+        try:
+            a = os.path.join(os.readlink("/proc/%d/cwd" % pid), a)
+        except OSError:
+            return None
+    try:
+        a = os.path.realpath(a)
+        if os.path.isfile(a) and os.path.getsize(a) > 1024:
+            return a
+    except OSError:
+        pass
+    return None
+
+
+def game_exes(cls, pid):
+    """candidate .exe paths for a window's process tree, best first (a plain list: nothing is opened as code)"""
+    stem = re.sub(r"[^a-z0-9]", "", cls.lower())
+    found, appid = [], None
+    for p in descendants(pid) if pid > 1 else []:
+        env = proc_env(p)
+        appid = appid or env.get("SteamAppId") or env.get("SteamGameId")
+        for arg in proc_read(p, "cmdline").split(b"\0")[:64]:
+            s = arg.decode("utf-8", "replace")
+            if not s.lower().endswith(".exe"):
+                continue
+            base = re.split(r"[\\/]", s)[-1][:-4].lower()
+            host = to_host_path(s, p, env)
+            if host and base not in NOT_GAME_EXE and "/windows/" not in host.lower() and host not in found:
+                found.append(host)
+    cands = list(found)
+    for host in found:
+        d = os.path.dirname(host)
+        try:
+            for n in sorted(os.listdir(d))[:200]:
+                if n.lower().endswith(".exe") and os.path.join(d, n) not in cands and n[:-4].lower() not in NOT_GAME_EXE:
+                    cands.append(os.path.join(d, n))
+        except OSError:
+            pass
+    def score(p):
+        s = re.sub(r"[^a-z0-9]", "", os.path.basename(p)[:-4].lower())
+        return 0 if stem and (s == stem or s in stem or stem in s) and "eac" not in s else 1
+    cands.sort(key=score)  # stable: class match first, then cmdline order, then siblings
+    return cands[:8], appid
+
+
+# ---- 3. Steam librarycache
+def steam_icon(appid, dest):
+    if not appid or not re.match(r"^\d{1,10}$", str(appid)):
+        return False
+    for root in ("~/.local/share/Steam", "~/.steam/steam", "~/.var/app/com.valvesoftware.Steam/.local/share/Steam"):
+        d = os.path.join(os.path.expanduser(root), "appcache", "librarycache", str(appid))
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        hashed = [n for n in names if re.match(r"^[0-9a-f]{40}\.(jpg|png)$", n)]
+        for n in hashed + [x for x in ("logo.png", "header.jpg", "library_600x900.jpg") if x in names]:
+            if finish(os.path.join(d, n), dest, None, square=True):
+                return True
+    return False
+
+
+def icon(cls, pid, title):
+    cls = (cls or "")[:120]
+    title = (title or "")[:120]
+    if not cls:
+        return out({"ok": False, "error": "no class"})
+    os.makedirs(ICON_DIR, exist_ok=True)
+    dest = os.path.join(ICON_DIR, icon_key(cls, title) + ".png")
+    if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        return out({"ok": True, "path": dest})
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        pid = 0
+    ok = False
+    if not re.match(r"^steam_(proton|app)", cls, re.I):
+        ok = icon_from_desktop(cls, dest)
+    appid = None
+    m = re.match(r"^steam_app_(\d+)$", cls, re.I)
+    if m:
+        appid = m.group(1)
+    if not ok:
+        exes, env_appid = game_exes(cls, pid)
+        appid = appid or env_appid
+        for exe in exes:
+            if exe_icon(exe, dest):
+                ok = True
+                break
+    if not ok and appid:
+        ok = steam_icon(appid, dest)
+    out({"ok": True, "path": dest} if ok else {"ok": False, "error": "no icon"})
+
+
+HELPER_NAMES = ("audio-ctl", "kb-layout", "logi-ctl", "power.sh", "q3-ctl", "rigset-appwatch", "rigset-ctl", "xm4-ctl", "yeti-ctl")
+TRANSIENT_UNITS = ("rigset-appwatch", "yeti-voice", "yeti-knob", "yeti-autogain")
+
+
+def migrate_units(args):
+    """One-off: user units written before the helpers/ layout name <plugin>/<helper> in ExecStart; point them at
+    <plugin>/helpers/<helper>, then daemon-reload. --dry-run prints the plan and writes nothing. Never starts or stops a unit."""
+    import glob
+    import subprocess
+    dry = "--dry-run" in args
+    plugin = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if "--plugin" in args:  # plugin root named in the old unit files (a symlinked install, or a test)
+        plugin = os.path.abspath(args[args.index("--plugin") + 1])
+    udir = os.path.expanduser("~/.config/systemd/user")
+    pat = re.compile(r"(?<![\w./-])" + re.escape(plugin) + r"/(" + "|".join(re.escape(n) for n in HELPER_NAMES) + r")(?=[\s\"']|$)")
+    changed, skipped = [], []
+    for path in sorted(glob.glob(os.path.join(udir, "*.service"))):
+        try:
+            txt = open(path).read()
+        except OSError:
+            continue
+        new = pat.sub(lambda m: plugin + "/helpers/" + m.group(1), txt)
+        if new == txt:
+            continue
+        for a, b in zip(txt.splitlines(), new.splitlines()):
+            if a != b:
+                changed.append({"unit": os.path.basename(path), "from": a.strip(), "to": b.strip()})
+        if not dry:
+            tmp = path + ".rigset-tmp"
+            with open(tmp, "w") as f:
+                f.write(new)
+            os.replace(tmp, path)
+    stale = []
+    for u in TRANSIENT_UNITS:  # transient units live in /run: not rewritable, they pick the new path on their next start
+        try:
+            r = subprocess.run(["systemctl", "--user", "show", "-p", "ExecStart", "--value", u + ".service"],
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if pat.search(r.stdout) and not any(c["unit"] == u + ".service" for c in changed):
+            stale.append(u)
+    reloaded = False
+    if changed and not dry:
+        reloaded = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30).returncode == 0
+    out({"ok": True, "dry_run": dry, "plugin": plugin, "rewritten": changed, "daemon_reload": reloaded,
+         "restart_to_pick_up_new_path": stale, "skipped": skipped})
+
+
+def restart_appwatch(args):
+    """After a plugin install or update the running watcher still holds the old code in memory: restart it. A unit that is not running stays stopped."""
+    import subprocess
+    dry = "--dry-run" in args
+    try:
+        run = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "rigset-appwatch.service"], timeout=10).returncode == 0
+        if run and "--force" not in args:         # the shell calls this at every start: restart only a watcher that runs older code
+            try:
+                with open(os.path.join(STATE_DIR, "bcorne-game.json")) as f:
+                    stamp = json.load(f).get("codeStamp")
+                run = stamp != os.stat(os.path.join(os.path.dirname(os.path.realpath(__file__)), "rigset-appwatch")).st_mtime_ns
+            except (OSError, ValueError, AttributeError):
+                pass                              # no stamp = a watcher from before stamps: restart
+        if run and not dry:
+            run = subprocess.run(["systemctl", "--user", "restart", "rigset-appwatch.service"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        run = False
+    out({"ok": True, "dry_run": dry, "restarted": run and not dry, "was_running": run})
+
+
+def selftest():
+    """No hardware: a fake wire records frames. Banned calls must be refused and never sent; allowed reads must go through."""
+    sent = []
+    real = hidpp._request
+    hidpp._request = lambda fd, idx, fi, fn, params, timeout: (sent.append((fi, fn)), bytes([1]) + bytes(15))[1]
+    dev = hidpp.Device(type("N", (), {"name": "fake"})(), -1, 1, None)
+    res = {}
+    try:
+        for fid, fn in [(0x1814, 0), (0x1814, 1), (0x00C2, 0), (0x00C3, 1), (0x8100, 9), (0x8060, 3), (0x1234, 0)]:
+            n = len(sent)
+            try:
+                dev.call(fid, fn)
+                res["%04X.%d" % (fid, fn)] = "SENT"
+            except hidpp.HidppError as e:
+                ok = len(sent) == n and common.classify(str(e)) == "blocked"
+                res["%04X.%d" % (fid, fn)] = "refused" if ok else "BAD"
+        try:
+            dev.request(5, 1)
+            res["raw"] = "SENT"
+        except hidpp.HidppError:
+            res["raw"] = "refused"
+        for fid in NEVER:
+            try:
+                dev.feature(fid)
+                res["lookup %04X" % fid] = "SENT"
+            except hidpp.HidppError:
+                res["lookup %04X" % fid] = "refused"
+        for fid, fn in [(0x0003, 0), (0x8060, 0), (0x8060, 1), (0x8100, 0), (0x8100, 2)]:
+            try:
+                dev.call(fid, fn)
+                res["%04X.%d" % (fid, fn)] = "ok"
+            except hidpp.HidppError as e:
+                res["%04X.%d" % (fid, fn)] = "FAIL " + str(e)
+    finally:
+        hidpp._request = real
+    good = all(v in ("refused", "ok") for v in res.values())
+    out({"ok": good, "results": res, "code": None if good else "blocked"})
+    if not good:
+        sys.exit(1)
+
+
+def autoreg_cmd(cmd, args):
+    """Devices Rigset does not know yet (read only): newdev | newdev-request <id> | newdev-dismiss <id> | newdev-ignore <id> [name] | newdev-unignore <id> | newdev-offer <name> | prefs | prefs-set <newdev|autostart> <on|off> | prefs-set language <auto|en|es> | registry list|live|add|forget."""
+    import autoreg  # noqa: E402  (next to this file)
+    if cmd == "prefs":
+        import prefs  # noqa: E402
+        out(prefs.status())
+        return
+    if cmd == "prefs-set":
+        import prefs  # noqa: E402
+        ok, err = prefs.set_pref(args[0] if args else "", args[1] if len(args) > 1 else "")
+        out({"ok": True, "prefs": prefs.read()} if ok else {"ok": False, "error": err})
+        return
+    if cmd == "newdev":
+        import prefs  # noqa: E402
+        offers, nopage = autoreg.scan_all()
+        nopage = [dict(d, issue_url=autoreg.request_url(d, RIGSET_UPSTREAM)) for d in nopage]  # one prefilled request per device
+        out({"ok": True, "devices": offers, "unsupported": nopage,
+             "issue_url": autoreg.request_url({}, RIGSET_UPSTREAM), "newdev": prefs.read()["newdev"],
+             "registered": [r["id"] for r in autoreg.registry_read()],
+             "ignored": autoreg.state_read()["ignored"]})
+        return
+    if cmd == "registry":
+        sub = args[0] if args else "list"
+        if sub == "list":
+            out({"ok": True, "devices": autoreg.registry_read()})
+        elif sub == "live":
+            out({"ok": True, "devices": autoreg.registry_live()})
+        elif sub == "add" and len(args) >= 4:
+            e = autoreg.registry_add({"id": args[1], "kind": args[2], "name": args[3], "photo": args[4] if len(args) > 4 else ""})
+            out({"ok": True, "device": e} if e else {"ok": False, "error": "io: cannot write the registry"})
+        elif sub == "forget" and len(args) >= 2:
+            out({"ok": True, "removed": autoreg.registry_forget(args[1])})
+        else:
+            out({"ok": False, "error": "usage: registry list | live | add <id> <kind> <name> [photo] | forget <id>"})
+        return
+    if not args:
+        out({"ok": False, "error": "usage: %s <id>" % cmd})
+        return
+    if cmd == "newdev-offer":
+        # the page asks for an offer for the connected output named args[0]: bring back "Not now" devices, then set it up
+        autoreg.undismiss_all()
+        rows = autoreg.scan()
+        want = args[0].lower()
+        dev = next((d for d in rows if want and (want in d["name"].lower() or d["name"].lower() in want)), None) or next((d for d in rows if d.get("kind") == "headphones"), None)
+        out({"ok": True, "url": autoreg.request_url(dev, RIGSET_UPSTREAM)} if dev else {"ok": False, "error": "no such device: not connected or already registered"})
+        return
+    if cmd == "newdev-ignore":
+        out({"ok": autoreg.ignore(args[0], args[1] if len(args) > 1 else "")})
+        return
+    if cmd == "newdev-unignore":
+        out({"ok": autoreg.unignore(args[0])})
+        return
+    dev = next((d for d in autoreg.scan() if d["id"] == args[0]), None)
+    if cmd == "newdev-dismiss":
+        out({"ok": autoreg.dismiss(args[0])})
+    elif dev is None:
+        out({"ok": False, "error": "no such device: not connected or already registered"})
+    else:
+        out({"ok": True, "url": autoreg.request_url(dev, RIGSET_UPSTREAM)})
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if hidpp is None and cmd not in NO_HIDPP:
+        out({"ok": False, "code": "pro_x_driver_missing", "error": "the bundled gpro-control module (helpers/gpro_control) is missing: reinstall the plugin (needed for the PRO X)"})
+        return
+    try:
+        if cmd == "status":
+            status()
+        elif cmd == "watch":
+            watch()
+        elif cmd == "ping":
+            out(ping_once())
+        elif cmd == "apply":
+            apply(sys.argv[2:])
+        elif cmd == "onboard":
+            dev = open_dev()
+            dev.set_onboard_mode(True)
+            status()
+        elif cmd == "onboard-backup":
+            onboard_backup()
+        elif cmd == "onboard-restore":
+            onboard_restore(sys.argv[2] if len(sys.argv) > 2 else None)
+        elif cmd == "onboard-read":
+            onboard_read()
+        elif cmd == "onboard-select":
+            onboard_select(int(sys.argv[2]))
+        elif cmd == "onboard-slot":
+            onboard_slot(sys.argv[2])
+        elif cmd == "onboard-apply":
+            av = sys.argv[2:]
+            stage = None
+            if "--stage" in av:
+                i = av.index("--stage")
+                stage = int(av[i + 1])
+                av = av[:i] + av[i + 2:]
+            onboard_apply(int(av[0]), int(av[1]) if len(av) > 2 else None, int(av[2]) if len(av) > 2 else None, stage)
+        elif cmd == "perm":
+            perm()
+        elif cmd == "onboard-button":
+            onboard_button(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+        elif cmd == "restart-appwatch":
+            restart_appwatch(sys.argv[2:])
+        elif cmd == "migrate-units":
+            migrate_units(sys.argv[2:])
+        elif cmd == "icon":
+            icon(sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "0",
+                 sys.argv[4] if len(sys.argv) > 4 else "")
+        elif cmd == "load":
+            load()
+        elif cmd == "selftest":
+            selftest()
+        elif cmd in ("prefs", "prefs-set", "newdev", "newdev-request", "newdev-dismiss", "newdev-ignore", "newdev-unignore", "newdev-offer", "registry"):
+            autoreg_cmd(cmd, sys.argv[2:])
+        elif cmd == "save":
+            save(sys.argv[2])
+        else:
+            sys.exit("unknown command")
+    except (HidppError, OSError, ValueError) as e:
+        out({"ok": False, "error": str(e)[:120]})
+
+
+if __name__ == "__main__":
+    main()

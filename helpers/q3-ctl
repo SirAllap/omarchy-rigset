@@ -1,0 +1,691 @@
+#!/usr/bin/env -S python3 -I
+"""q3-ctl: JSON bridge between the Q3 page and a Keychron Q3 (VIA, raw HID).
+
+  q3-ctl read
+  q3-ctl light <brightness|effect|speed|color> <values> [--dry-run]
+  q3-ctl light-save [--dry-run]
+  q3-ctl key <layer> <row> <col> <keycode> [--dry-run]
+  q3-ctl restore-keymap [--dry-run]
+  q3-ctl macros read
+  q3-ctl macros backup [--dry-run]
+  q3-ctl macros set <index> <json|@file|-> [--dry-run] [--force]
+  q3-ctl macros restore <file|latest> [--dry-run]
+
+Every subcommand prints one JSON line. The node is found by scanning
+/sys/class/hidraw for VID 3434 PID 0123 with a report descriptor whose first
+usage is page 0xFF60 usage 0x61 (never a fixed hidrawN).
+
+Only the VIA commands listed in SEND_OK can leave this program. keymap_reset,
+eeprom_reset, bootloader_jump, macro_reset, set_keyboard_value and set_buffer
+are refused in code, and keycodes that reboot or wipe the keyboard are refused.
+The macro buffer writer (0x0F) is refused everywhere except inside the macro
+commands, which back up the buffer first, write only the chunks that differ and
+read the whole buffer back.
+
+Macro buffer format (VIA protocol 9, same as VIA's MacroAPI for protocol < 11):
+macros are separated by 0x00; inside a macro a plain byte is a typed character
+(printable ASCII, tab, newline) and 0x01 starts an action: 0x01 tap, 0x02 down,
+0x03 up, each followed by one HID keycode byte. 0x04 "ms|" (delay) exists only
+from protocol 11 on, so it is decoded but refused when encoding on protocol 9.
+Actions as JSON: {"t":"text","v":"hi"} {"t":"tap","k":40} {"t":"down","k":225}
+{"t":"up","k":225} {"t":"delay","ms":100}. Macro keycodes in the keymap are
+0x5F12..0x5F21 (MACRO0..MACRO15) in protocol 9.
+"""
+import fcntl
+import glob
+import json
+import os
+import select
+import struct
+import sys
+import time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402  (shared plumbing, next to this file)
+
+VID, PID = common.hexid(common.devices()["keychron_q3"]["vid"]), common.hexid(common.devices()["keychron_q3"]["hid_pid"])
+ROWS, COLS = 6, 16
+STATE = common.STATE_DIR
+LIGHT_BACKUP = os.path.join(STATE, "q3-backup.json")
+KEYMAP_BACKUP = os.path.join(STATE, "q3-keymap-backup.json")
+
+CMD_PROTOCOL, CMD_KBVALUE, CMD_GET_KEYCODE, CMD_SET_KEYCODE = 0x01, 0x02, 0x04, 0x05
+CMD_LIGHT_SET, CMD_LIGHT_GET, CMD_LIGHT_SAVE = 0x07, 0x08, 0x09
+CMD_MACRO_COUNT, CMD_MACRO_SIZE = 0x0C, 0x0D
+CMD_MACRO_GET, CMD_MACRO_SET = 0x0E, 0x0F
+CMD_LAYERS, CMD_GET_BUFFER = 0x11, 0x12
+CMD_DEFAULT_LAYER = 0xA3   # Keychron firmware: read-only; other firmware answers 0xFF (unhandled)
+
+# the only first bytes that may be sent
+SEND_OK = {CMD_PROTOCOL, CMD_KBVALUE, CMD_GET_KEYCODE, CMD_SET_KEYCODE, CMD_LIGHT_SET,
+           CMD_LIGHT_GET, CMD_LIGHT_SAVE, CMD_MACRO_COUNT, CMD_MACRO_SIZE, CMD_MACRO_GET, CMD_MACRO_SET,
+           CMD_LAYERS, CMD_GET_BUFFER, CMD_DEFAULT_LAYER}
+# set_keyboard_value, keymap_reset, eeprom_reset, bootloader_jump, macro_reset, set_buffer
+NEVER = {0x03, 0x06, 0x0A, 0x0B, 0x10, 0x13}
+MACRO_BACKUP_GLOB = os.path.join(STATE, "q3-macros-*.bin")
+MACRO_CHUNK = 28
+MACRO_KEY0, MACRO_KEYN = 0x5F12, 0x5F21   # MACRO0..MACRO15, protocol 9 numbering
+DELAY_PROTOCOL = 11
+# uptime only
+KBVALUE_OK = {0x01}
+
+LIGHT_IDS = {"brightness": 0x80, "effect": 0x81, "speed": 0x82, "color": 0x83}
+EFFECT_MAX = 22  # VIA definition "underglowEffects" lists ids 0-22 for this Q3 (same list as q3keys.js EFFECTS)
+# bootloader / debug / eeprom-clear keycodes, old and new numbering. The whole quantum blocks are refused
+# (range ends are exclusive: 0x7C03 is the new-numbering EEPROM clear), except the keycodes the UI offers.
+KEYCODE_QUANTUM_OK = {0x5C14}   # NKRO toggle
+BLOCKED_KEYCODES = (set(range(0x5C00, 0x5C10)) | set(range(0x7C00, 0x7C20))) - KEYCODE_QUANTUM_OK
+
+
+class CtlError(Exception):
+    pass
+
+
+def pkt(*b):
+    if len(b) > 32:
+        raise CtlError("packet too long")
+    return bytes(b) + bytes(32 - len(b))
+
+
+def be16(b, o):
+    return (b[o] << 8) | b[o + 1]
+
+
+def check_range(name, v, lo, hi):
+    if not isinstance(v, int) or v < lo or v > hi:
+        raise CtlError("%s must be %d..%d, got %r" % (name, lo, hi, v))
+    return v
+
+
+def enc_key_write(layer, row, col, code):
+    check_range("layer", layer, 0, 3)
+    check_range("row", row, 0, ROWS - 1)
+    check_range("col", col, 0, COLS - 1)
+    check_range("keycode", code, 0, 0xFFFF)
+    if code in BLOCKED_KEYCODES:
+        raise CtlError("keycode 0x%04X reboots or wipes the keyboard: refused" % code)
+    return pkt(CMD_SET_KEYCODE, layer, row, col, code >> 8, code & 255)
+
+
+def enc_key_read(layer, row, col):
+    return pkt(CMD_GET_KEYCODE, layer, row, col)
+
+
+def enc_light_set(kind, vals):
+    if kind not in LIGHT_IDS:
+        raise CtlError("light kind must be brightness|effect|speed|color")
+    i = LIGHT_IDS[kind]
+    if kind == "color":
+        if len(vals) != 2:
+            raise CtlError("color needs hue and saturation (0..255)")
+        return pkt(CMD_LIGHT_SET, i, check_range("hue", vals[0], 0, 255), check_range("sat", vals[1], 0, 255))
+    if len(vals) != 1:
+        raise CtlError("%s needs one value" % kind)
+    hi = EFFECT_MAX if kind == "effect" else 255
+    return pkt(CMD_LIGHT_SET, i, check_range(kind, vals[0], 0, hi))
+
+
+def enc_light_get(kind):
+    return pkt(CMD_LIGHT_GET, LIGHT_IDS[kind])
+
+
+def enc_light_save():
+    return pkt(CMD_LIGHT_SAVE, 0)
+
+
+def hexs(b):
+    return b.hex(" ")
+
+
+def first_usage(desc):
+    """(usage_page, usage) before the first collection of a report descriptor."""
+    i, page, usage = 0, None, None
+    while i < len(desc):
+        p = desc[i]
+        if p == 0xFE:  # long item
+            i += 3 + (desc[i + 1] if i + 1 < len(desc) else 0)
+            continue
+        size = (0, 1, 2, 4)[p & 3]
+        data = int.from_bytes(desc[i + 1:i + 1 + size], "little")
+        typ, tag = (p >> 2) & 3, p >> 4
+        if typ == 1 and tag == 0 and page is None:
+            page = data
+        elif typ == 2 and tag == 0 and usage is None:
+            usage = data
+        elif typ == 0 and tag == 0xA:
+            return page, usage
+        i += 1 + size
+    return page, usage
+
+
+def find_node():
+    for p in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(p + "/device/uevent") as f:
+                uev = f.read()
+            with open(p + "/device/report_descriptor", "rb") as f:
+                desc = f.read()
+        except OSError:
+            continue
+        if ("HID_ID=0003:%08X:%08X" % (VID, PID)) not in uev.upper():
+            continue
+        if first_usage(desc) == (0xFF60, 0x61):
+            return "/dev/" + os.path.basename(p)
+    raise CtlError("keyboard not found (3434:0123 raw HID)")
+
+
+class Dev:
+    def __init__(self):
+        self.path = find_node()
+        self.fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+
+    def close(self):
+        if self.fd is None:
+            return
+        fd, self.fd = self.fd, None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def drain(self):
+        while select.select([self.fd], [], [], 0)[0]:
+            os.read(self.fd, 64)
+
+    def req(self, buf, timeout=1.0, tries=2, macro_write=False):
+        c = buf[0]
+        if c in NEVER or c not in SEND_OK:
+            raise CtlError("command 0x%02X is not allowed" % c)
+        if c == CMD_MACRO_SET and not macro_write:
+            raise CtlError("macro writes only through the macros commands")
+        if c == CMD_KBVALUE and buf[1] not in KBVALUE_OK:
+            raise CtlError("keyboard value 0x%02X is not allowed" % buf[1])
+        for _ in range(tries):
+            self.drain()
+            os.write(self.fd, b"\x00" + buf)
+            if select.select([self.fd], [], [], timeout)[0]:
+                r = os.read(self.fd, 64)
+                if r[0] == 0xFF:
+                    raise CtlError("command 0x%02X not handled by the firmware" % c)
+                return r
+        raise CtlError("no reply to command 0x%02X" % c)
+
+    def keycode(self, l, r, c):
+        rep = self.req(enc_key_read(l, r, c))
+        return be16(rep, 4)
+
+    def layers(self):
+        return self.req(pkt(CMD_LAYERS))[1]
+
+    def keymap(self, layers):
+        total = layers * ROWS * COLS * 2
+        buf = bytearray()
+        for off in range(0, total, 28):
+            n = min(28, total - off)
+            r = self.req(pkt(CMD_GET_BUFFER, off >> 8, off & 255, n))
+            buf += r[4:4 + n]
+        return [[[be16(buf, ((l * ROWS + rw) * COLS + c) * 2) for c in range(COLS)] for rw in range(ROWS)]
+                for l in range(layers)]
+
+    def protocol(self):
+        return be16(self.req(pkt(CMD_PROTOCOL)), 1)
+
+    def macro_info(self):
+        return self.req(pkt(CMD_MACRO_COUNT))[1], be16(self.req(pkt(CMD_MACRO_SIZE)), 1)
+
+    def macro_buffer(self, size):
+        buf = bytearray()
+        for off in range(0, size, MACRO_CHUNK):
+            n = min(MACRO_CHUNK, size - off)
+            r = self.req(pkt(CMD_MACRO_GET, off >> 8, off & 255, n))
+            buf += r[4:4 + n]
+        return bytes(buf)
+
+    def lighting(self):
+        out = {}
+        for k in ("brightness", "effect", "speed"):
+            out[k] = self.req(enc_light_get(k))[2]
+        r = self.req(enc_light_get("color"))
+        out["hue"], out["sat"] = r[2], r[3]
+        return out
+
+    def read_all(self):
+        proto = be16(self.req(pkt(CMD_PROTOCOL)), 1)
+        layers = self.layers()
+        up = struct.unpack(">I", self.req(pkt(CMD_KBVALUE, 0x01))[2:6])[0]
+        return {"ok": True, "hidraw": self.path, "protocol": proto, "layers": layers, "rows": ROWS, "cols": COLS,
+                "keymap": self.keymap(layers),
+                "macro_count": self.req(pkt(CMD_MACRO_COUNT))[1],
+                "macro_size": be16(self.req(pkt(CMD_MACRO_SIZE)), 1),
+                "lighting": self.lighting(), "uptime_ms": up}
+
+
+def save_new(path, obj):
+    """Write obj to path, never replacing an existing file."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    try:
+        os.link(tmp, path)
+        made = True
+    except FileExistsError:
+        made = False
+    finally:
+        os.unlink(tmp)
+    return made
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def ensure_light_backup(dev):
+    if os.path.exists(LIGHT_BACKUP):
+        return False
+    return save_new(LIGHT_BACKUP, {"saved": int(time.time()), "lighting": dev.lighting()})
+
+
+def ensure_keymap_backup(dev):
+    if os.path.exists(KEYMAP_BACKUP):
+        return False
+    n = dev.layers()
+    return save_new(KEYMAP_BACKUP, {"saved": int(time.time()), "layers": n, "rows": ROWS, "cols": COLS,
+                                    "keymap": dev.keymap(n)})
+
+
+def parse_int(s):
+    try:
+        return int(str(s), 0)
+    except ValueError:
+        raise CtlError("not a number: %r" % s)
+
+
+def out(obj, code=0):
+    common.out(obj, compact=True, code=code)
+
+
+def cmd_read():
+    d = Dev()
+    try:
+        r = d.read_all()
+        kb = load_json(KEYMAP_BACKUP)
+        lb = load_json(LIGHT_BACKUP)
+        r["keymap_backup"] = kb["keymap"] if kb else None
+        r["light_backup"] = lb["lighting"] if lb else None
+        return r
+    finally:
+        d.close()
+
+
+def cmd_light(args, dry):
+    if len(args) < 2:
+        raise CtlError("usage: light <brightness|effect|speed|color> <values>")
+    kind, vals = args[0], [parse_int(a) for a in args[1:]]
+    buf = enc_light_set(kind, vals)
+    if dry:
+        return {"ok": True, "dry_run": True, "would_send": [hexs(buf), hexs(enc_light_get(kind))]}
+    d = Dev()
+    try:
+        made = ensure_light_backup(d)
+        d.req(buf)
+        lt = d.lighting()
+        want = {"brightness": [("brightness", 0)], "effect": [("effect", 0)], "speed": [("speed", 0)],
+                "color": [("hue", 0), ("sat", 1)]}[kind]
+        match = all(lt[k] == vals[i] for k, i in want)
+        return {"ok": True, "lighting": lt, "match": match, "backup_created": made}
+    finally:
+        d.close()
+
+
+def cmd_light_save(dry):
+    buf = enc_light_save()
+    if dry:
+        return {"ok": True, "dry_run": True, "would_send": [hexs(buf)]}
+    d = Dev()
+    try:
+        made = ensure_light_backup(d)
+        d.req(buf)
+        return {"ok": True, "saved": True, "lighting": d.lighting(), "backup_created": made}
+    finally:
+        d.close()
+
+
+def cmd_key(args, dry):
+    if len(args) != 4:
+        raise CtlError("usage: key <layer> <row> <col> <keycode>")
+    l, r, c, code = (parse_int(a) for a in args)
+    w = enc_key_write(l, r, c, code)
+    if dry:
+        return {"ok": True, "dry_run": True, "would_send": [hexs(w), hexs(enc_key_read(l, r, c))]}
+    d = Dev()
+    try:
+        if l >= d.layers():
+            raise CtlError("layer %d does not exist" % l)
+        made = ensure_keymap_backup(d)
+        d.req(w)
+        back = d.keycode(l, r, c)
+        return {"ok": True, "layer": l, "row": r, "col": c, "keycode": code, "readback": back,
+                "match": back == code, "backup_created": made}
+    finally:
+        d.close()
+
+
+def cmd_restore(dry):
+    bk = load_json(KEYMAP_BACKUP)
+    if not bk:
+        raise CtlError("no keymap backup at %s" % KEYMAP_BACKUP)
+    km = bk["keymap"]
+    if dry:
+        sent = []
+        for l, layer in enumerate(km):
+            for r, row in enumerate(layer):
+                for c, code in enumerate(row):
+                    sent.append(hexs(enc_key_write(l, r, c, code)))
+        return {"ok": True, "dry_run": True, "would_send": sent, "note": "every key; the real run writes only keys that differ"}
+    d = Dev()
+    try:
+        cur = d.keymap(len(km))
+        done = bad = 0
+        for l, layer in enumerate(km):
+            for r, row in enumerate(layer):
+                for c, code in enumerate(row):
+                    if cur[l][r][c] == code:
+                        continue
+                    d.req(enc_key_write(l, r, c, code))
+                    if d.keycode(l, r, c) == code:
+                        done += 1
+                    else:
+                        bad += 1
+        return {"ok": bad == 0, "restored": done, "mismatches": bad}
+    finally:
+        d.close()
+
+
+# ---- macros: pure encode/decode (tested without the keyboard) ----
+TEXT_OK = set(range(0x20, 0x7F)) | {9, 10}
+ACTIONS = {"tap": 1, "down": 2, "up": 3}
+ACTION_NAMES = {v: k for k, v in ACTIONS.items()}
+
+
+def decode_macro(raw):
+    """bytes of one macro -> list of actions; ValueError on anything unknown."""
+    out, text, i = [], bytearray(), 0
+
+    def flush():
+        if text:
+            out.append({"t": "text", "v": text.decode("ascii")})
+            text.clear()
+    while i < len(raw):
+        b = raw[i]
+        if b == 1:
+            flush()
+            if i + 1 >= len(raw):
+                raise ValueError("action cut off at byte %d" % i)
+            a = raw[i + 1]
+            if a in ACTION_NAMES:
+                if i + 2 >= len(raw) or raw[i + 2] == 0:
+                    raise ValueError("action without keycode at byte %d" % i)
+                out.append({"t": ACTION_NAMES[a], "k": raw[i + 2]})
+                i += 3
+            elif a == 4:
+                j = raw.find(b"|", i + 2)
+                digits = raw[i + 2:j] if j >= 0 else b""
+                if j < 0 or not digits.isdigit() or len(digits) > 4:
+                    raise ValueError("bad delay at byte %d" % i)
+                out.append({"t": "delay", "ms": int(digits)})
+                i = j + 1
+            else:
+                raise ValueError("unknown action 0x%02X at byte %d" % (a, i))
+        elif b in TEXT_OK:
+            text.append(b)
+            i += 1
+        else:
+            raise ValueError("unsupported byte 0x%02X at %d" % (b, i))
+    flush()
+    return out
+
+
+def encode_macro(actions, delay_ok=False):
+    """list of actions -> bytes of one macro (no terminator)."""
+    if not isinstance(actions, list):
+        raise CtlError("a macro is a list of actions")
+    out = bytearray()
+    for n, a in enumerate(actions):
+        t = a.get("t") if isinstance(a, dict) else None
+        if t == "text":
+            v = a.get("v")
+            if not isinstance(v, str) or not v:
+                raise CtlError("action %d: text must be a non-empty string" % n)
+            for ch in v:
+                if ord(ch) not in TEXT_OK:
+                    raise CtlError("action %d: character %r cannot be typed by a macro (printable ASCII only)" % (n, ch))
+            out += v.encode("ascii")
+        elif t in ACTIONS:
+            k = a.get("k")
+            if not isinstance(k, int) or isinstance(k, bool) or not 0x04 <= k <= 0xE7:
+                raise CtlError("action %d: keycode must be a HID code 4..231, got %r" % (n, k))
+            out += bytes((1, ACTIONS[t], k))
+        elif t == "delay":
+            ms = a.get("ms")
+            if not delay_ok:
+                raise CtlError("action %d: this firmware (VIA protocol < %d) has no macro delay" % (n, DELAY_PROTOCOL))
+            if not isinstance(ms, int) or isinstance(ms, bool) or not 0 <= ms <= 9999:
+                raise CtlError("action %d: delay must be 0..9999 ms" % n)
+            out += b"\x01\x04" + str(ms).encode() + b"|"
+        else:
+            raise CtlError("action %d: unknown type %r" % (n, t))
+    return bytes(out)
+
+
+def split_buffer(buf, count):
+    parts = buf.split(b"\0")[:count]
+    return parts + [b""] * (count - len(parts))
+
+
+def decode_buffer(buf, count):
+    res = []
+    for i, raw in enumerate(split_buffer(buf, count)):
+        try:
+            res.append({"i": i, "actions": decode_macro(raw), "bytes": len(raw), "error": None})
+        except ValueError as e:
+            res.append({"i": i, "actions": None, "bytes": len(raw), "error": str(e), "hex": raw.hex()})
+    return res
+
+
+def encode_buffer(parts, size):
+    """macro byte strings -> full buffer of exactly size bytes (zero padded)."""
+    body = b"\0".join(parts)
+    if len(body) > size - 1:
+        raise CtlError("macros need %d bytes, the keyboard has %d (keep 1 spare)" % (len(body), size))
+    return body + bytes(size - len(body))
+
+
+def macro_chunks(old, new):
+    """[(offset, bytes)] of the 28-byte chunks that differ."""
+    return [(o, new[o:o + MACRO_CHUNK]) for o in range(0, len(new), MACRO_CHUNK) if new[o:o + MACRO_CHUNK] != old[o:o + MACRO_CHUNK]]
+
+
+def enc_macro_write(off, data, size):
+    if not data or len(data) > MACRO_CHUNK or off < 0 or off + len(data) > size:
+        raise CtlError("macro chunk out of range")
+    return pkt(CMD_MACRO_SET, off >> 8, off & 255, len(data), *data)
+
+
+def macro_backups():
+    return sorted(glob.glob(MACRO_BACKUP_GLOB))
+
+
+def new_backup_path():
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    p = os.path.join(STATE, "q3-macros-%s.bin" % stamp)
+    n = 1
+    while os.path.exists(p):
+        n += 1
+        p = os.path.join(STATE, "q3-macros-%s-%d.bin" % (stamp, n))
+    return p
+
+
+def backup_macros(cur, dry):
+    """Back up the live buffer unless the newest backup is identical; returns (path, created)."""
+    old = macro_backups()
+    if old:
+        try:
+            with open(old[-1], "rb") as f:
+                if f.read() == cur:
+                    return old[-1], False
+        except OSError:
+            pass
+    p = new_backup_path()
+    if not dry:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(cur)
+    return p, True
+
+
+def write_macro_buffer(d, cur, new, size):
+    """Write only the differing chunks, read the whole buffer back."""
+    sent = 0
+    for off, data in macro_chunks(cur, new):
+        d.req(enc_macro_write(off, data, size), macro_write=True)
+        sent += 1
+    back = d.macro_buffer(size)
+    return back == new, sent
+
+
+def parse_actions(src):
+    if src == "-":
+        src = sys.stdin.read()
+    elif src.startswith("@"):
+        with open(src[1:]) as f:
+            src = f.read()
+    try:
+        v = json.loads(src)
+    except ValueError as e:
+        raise CtlError("macro json: %s" % e)
+    if isinstance(v, dict):
+        v = v.get("actions")
+    return v
+
+
+def cmd_macros(args, dry, force):
+    if not args:
+        raise CtlError("usage: macros read | backup | set <index> <json> | restore <file|latest>")
+    sub, rest = args[0], args[1:]
+    d = Dev()
+    try:
+        proto = d.protocol()
+        count, size = d.macro_info()
+        cur = d.macro_buffer(size)
+        delay_ok = proto >= DELAY_PROTOCOL
+        if sub == "read":
+            dec = decode_buffer(cur, count)
+            return {"ok": True, "protocol": proto, "count": count, "size": size, "used": len(cur.rstrip(b"\0")),
+                    "delay_supported": delay_ok, "macros": dec, "backups": [os.path.basename(p) for p in macro_backups()][-5:],
+                    "key0": MACRO_KEY0}
+        if sub == "backup":
+            path, made = backup_macros(cur, dry)
+            return {"ok": True, "dry_run": dry, "path": path, "created": made and not dry, "would_create": made, "size": size}
+        if sub == "set":
+            if len(rest) != 2:
+                raise CtlError("usage: macros set <index> <json>")
+            idx = parse_int(rest[0])
+            check_range("index", idx, 0, count - 1)
+            actions = parse_actions(rest[1])
+            parts = split_buffer(cur, count)
+            if encode_buffer(parts, size) != cur and not force:
+                raise CtlError("the buffer has data after the last macro; refusing (use --force)")
+            for m in decode_buffer(cur, count):
+                if m["error"] and m["i"] != idx and not force:
+                    raise CtlError("macro %d is not decodable (%s); refusing to rewrite the buffer (use --force)" % (m["i"], m["error"]))
+            parts[idx] = encode_macro(actions, delay_ok)
+            new = encode_buffer(parts, size)
+            chunks = macro_chunks(cur, new)
+            bpath, made = backup_macros(cur, dry)
+            if dry:
+                return {"ok": True, "dry_run": True, "index": idx, "bytes": len(parts[idx]), "backup": bpath, "would_backup": made,
+                        "would_send": [hexs(enc_macro_write(o, c, size)) for o, c in chunks], "chunks": len(chunks)}
+            same, sent = write_macro_buffer(d, cur, new, size)
+            return {"ok": same, "index": idx, "bytes": len(parts[idx]), "chunks": sent, "match": same, "backup": bpath,
+                    "backup_created": made, **({} if same else {"error": "read back differs; restore with: macros restore " + bpath})}
+        if sub == "restore":
+            if len(rest) != 1:
+                raise CtlError("usage: macros restore <file|latest>")
+            src = rest[0]
+            if src == "latest":
+                allb = macro_backups()
+                if not allb:
+                    raise CtlError("no macro backup in %s" % STATE)
+                src = allb[-1]
+            try:
+                with open(src, "rb") as f:
+                    new = f.read()
+            except OSError as e:
+                raise CtlError("cannot read backup: %s" % e)
+            if len(new) != size:
+                raise CtlError("backup is %d bytes, the keyboard buffer is %d" % (len(new), size))
+            bpath, made = backup_macros(cur, dry)
+            chunks = macro_chunks(cur, new)
+            if dry:
+                return {"ok": True, "dry_run": True, "file": src, "backup": bpath, "would_backup": made,
+                        "would_send": [hexs(enc_macro_write(o, c, size)) for o, c in chunks], "chunks": len(chunks)}
+            same, sent = write_macro_buffer(d, cur, new, size)
+            return {"ok": same, "file": src, "chunks": sent, "match": same, "backup": bpath, "backup_created": made}
+        raise CtlError("unknown macros subcommand %r" % sub)
+    finally:
+        d.close()
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    force = "--force" in argv
+    args = [a for a in argv if a not in ("--dry-run", "--force")]
+    if not args:
+        raise CtlError("usage: q3-ctl read | layer | light | light-save | key | restore-keymap | macros")
+    cmd, rest = args[0], args[1:]
+    if cmd == "read":
+        return cmd_read()
+    if cmd == "layer":
+        d = Dev()
+        try:
+            return {"ok": True, "layer": d.req(pkt(CMD_DEFAULT_LAYER))[1]}
+        finally:
+            d.close()
+    if cmd == "light":
+        return cmd_light(rest, dry)
+    if cmd == "light-save":
+        return cmd_light_save(dry)
+    if cmd == "key":
+        return cmd_key(rest, dry)
+    if cmd == "restore-keymap":
+        return cmd_restore(dry)
+    if cmd == "macros":
+        return cmd_macros(rest, dry, force)
+    raise CtlError("unknown subcommand %r" % cmd)
+
+
+def one(argv):
+    try:
+        return main(argv)
+    except CtlError as e:
+        return {"ok": False, "error": str(e)}
+    except OSError as e:
+        return {"ok": False, "error": "%s" % e}
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["serve"]:
+        common.serve(one)
+        sys.exit(0)
+    try:
+        out(main(sys.argv[1:]))
+    except CtlError as e:
+        out({"ok": False, "error": str(e)}, 1)
+    except OSError as e:
+        out({"ok": False, "error": "%s" % e}, 1)

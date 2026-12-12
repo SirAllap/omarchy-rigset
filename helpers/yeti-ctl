@@ -1,0 +1,37 @@
+#!/usr/bin/env -S python3 -I
+"""yeti-ctl: helper of the io.github.sirallap.rigset Yeti Nano page.
+
+Every command prints ONE json line and, after a write, the fresh state.
+  yeti-ctl read                      state: ALSA gain/headphones, profiles from the conf, unit state
+  yeti-ctl gain N                    ALSA 'Mic' capture gain 0-33 dB (hardware gain, not the PipeWire volume)
+  yeti-ctl mute on|off               ALSA 'Mic' capture switch
+  yeti-ctl hp N                      ALSA 'PCM' headphone volume 0-96
+  yeti-ctl hpmute on|off             ALSA 'PCM' playback switch
+  yeti-ctl migrate                   retire the old yeti-profiles.service (also done by autostart on|off)
+  yeti-ctl autostart on|off          write+enable / disable+remove ~/.config/systemd/user/rigset-voice.service
+  yeti-ctl meter NODE                ~15 peak values/s (dBFS, one per line) from pw-record on NODE, until killed
+  yeti-ctl monitor [--stdout]        level analyser on the raw source, ~10/s -> ~/.local/state/io.github.sirallap.rigset/yeti-level.json
+                                     (peak, RMS, hold, clip events, speech, noise floor, ALSA gain, PipeWire volume, verdict)
+  yeti-ctl autogain [--ceiling N]    monitor + slow ALSA gain controller; log: yeti-autogain.log (run by the unit below)
+  yeti-ctl auto on|off|status        start/stop the transient user unit yeti-autogain (manual mode = unit stopped)
+  yeti-ctl guard                     background knob-mute: runs monitor only while another app records from the Yeti (started by MicMute)
+  yeti-ctl watch                     print yeti-level.json each time it changes (used while the unit is measuring)
+  yeti-ctl knob gain|volume|status   front knob = ALSA Mic gain (+-1 dB, grabs the device, unit yeti-knob) or PC volume (default)
+  yeti-ctl knob restore              start the unit if the saved mode is gain (for autostart); knob run = the daemon itself
+  yeti-ctl pwvol PERCENT             PipeWire volume of the raw source (software gain; above 100 can clip)
+  yeti-ctl test                      record 5 s of the raw source, report peak/verdict, play it back (pw-play); keeps yeti-test.wav
+  yeti-ctl voice status|set|apply|preset|on|off|default|ab raw|processed|offline|gen|lv2   Blue VO!CE style chain, unit yeti-voice, source "Rigset Voice"
+Test flags: --name DEV (knob run), --no-osd, --fake silence|sine:DB|speech:DB|clip, --fake-alsa N, --fake-pw V, --seconds N, --ceiling N, --state-dir DIR, --source NODE.
+A --fake run never touches the real gain or PipeWire volume (it uses an in-memory fake and runs faster than real time).
+Global flag --dry-run: nothing is executed or written; the json lists what would be.
+Never touches the running transient rigset-voice or yeti-voice unit and never changes the default source.
+"""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I: no script folder on the path; helpers/yeti/ is the package
+from yeti import core  # noqa: E402
+
+core.ENTRY = os.path.abspath(__file__)  # the units this helper writes re-run this very path
+from yeti.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

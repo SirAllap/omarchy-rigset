@@ -1,0 +1,56 @@
+name: New device
+
+# Gate for new-device PRs (adds qml/*Page.qml + helpers/*-ctl, or changes helpers/devices.json).
+# Other PRs: the "Check new device" job is skipped. The result is the job summary table; no bot comment.
+# Check 3 needs quickshell and /usr/share/omarchy/shell: set the repo variable RIGSET_CI_RUNNER to a runner that has them
+# (default ubuntu-latest, where check 3 fails by design). See docs/ci.md.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: new-device-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Detect new device
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      device: ${{ steps.detect.outputs.device }}
+    steps:
+      - name: Check out the PR with history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Is it a new-device PR?
+        id: detect
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "device=$(python3 tests/ci/check_new_device.py --detect --base "origin/$BASE_REF" --head "$HEAD_SHA")" >> "$GITHUB_OUTPUT"
+
+  check:
+    name: Check new device
+    needs: detect
+    if: needs.detect.outputs.device == 'true'
+    runs-on: ${{ vars.RIGSET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out the PR with history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Self-test the checker
+        run: python3 -m unittest -v tests/test_new_device_check.py
+      - name: Run the nine checks (summary table in the job summary)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tests/ci/check_new_device.py --base "origin/$BASE_REF" --head "$HEAD_SHA"

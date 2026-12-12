@@ -1,0 +1,824 @@
+#!/usr/bin/env -S python3 -I
+# audio-ctl: system audio for the Rigset "System audio" page. One json line per command.
+#   status | port SINK PORT | vol SINK PCT | mute SINK on|off | default SINK | watch
+#   chain status|on|off|preset NAME [SINK]|set k=v..|target SINK|shape on|off   (a Bluetooth output locks set/preset/on until shape is on)
+#   autoswitch on|off|status   (user unit rigset-jack: headphone port follows the jack; port only, never the default sink)
+# The chain "Rigset Output" is a PipeWire filter-chain sink (node rigset_output) built from builtin biquads plus the
+# LSP limiter; same approach as yeti-ctl voice. Nothing here changes the default sink except "default" (a UI click).
+import json, os, re, select, subprocess, sys, time, math
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402  (shared plumbing, next to this file)
+
+HOME = os.path.expanduser("~")
+_AUD = common.devices()["audio"]
+SDIR = common.STATE_DIR
+CONF = os.path.join(SDIR, "rigset-output.conf")
+JSON = os.path.join(SDIR, "rigset-output.json")
+CHAIN_UNIT = "rigset-output"
+NODE = "rigset_output"
+DESC = "Rigset Output"
+HP, LINE = "analog-output-headphones", "analog-output-lineout"
+JACK_UNIT = "rigset-jack"
+UDIR = os.path.join(HOME, ".config/systemd/user")
+MARK = "# managed by io.github.sirallap.rigset (audio-ctl)"
+LV2_DIRS = ["/usr/lib/lv2", "/usr/local/lib/lv2", os.path.join(HOME, ".lv2"), os.path.join(HOME, ".local/lib/lv2")]
+LSP = "http://lsp-plug.in/plugins/lv2/"
+# LSP 1.2 port symbols read from limiter_stereo.ttl
+LV2_PORTS = {"limiter_stereo": ["in_l", "in_r", "out_l", "out_r", "th"]}
+# 5 bands, same as the Yeti Voice EQ so the canvas is shared
+EQ_BANDS = [("bq_lowshelf", 100.0, 0.7), ("bq_peaking", 300.0, 0.9), ("bq_peaking", 1000.0, 1.0),
+            ("bq_peaking", 3500.0, 1.0), ("bq_highshelf", 9000.0, 0.7)]
+# key: (kind, lo, hi, default)
+ASPEC = {
+    "pre": ("f", -12, 12, 0), "bass": ("f", 0, 12, 0), "eq_on": ("b", 0, 1, True),
+    "eq0": ("f", -12, 12, 0), "eq1": ("f", -12, 12, 0), "eq2": ("f", -12, 12, 0), "eq3": ("f", -12, 12, 0), "eq4": ("f", -12, 12, 0),
+    "lim_on": ("b", 0, 1, False), "lim_ceil": ("f", -12, 0, -1), "bal": ("f", -100, 100, 0),
+}
+# every preset sets every parameter the others touch; unlisted ones take the default, so a preset always sounds the same
+APRESETS = {
+    "Flat": {},
+    "Gaming": {"eq0": -3, "eq1": -2, "eq2": 0, "eq3": 3, "eq4": 2.5, "lim_on": True, "lim_ceil": -1},
+    "Music": {"bass": 3, "eq0": 1.5, "eq1": -1, "eq2": -1.5, "eq3": 1, "eq4": 3, "lim_on": True, "lim_ceil": -1},
+    "Movie": {"bass": 5, "eq0": 2, "eq1": 0, "eq2": 2.5, "eq3": 1.5, "eq4": 0, "lim_on": True, "lim_ceil": -2},
+    "Voice clarity": {"eq0": -4, "eq1": -2, "eq2": 2, "eq3": 3.5, "eq4": 0, "lim_on": True, "lim_ceil": -1},
+}
+AORDER = ["Flat", "Gaming", "Music", "Movie", "Voice clarity"]
+# stable ids: the UI translates by id; the English name stays as the 'text' fallback
+PRESET_IDS = {"Flat": "flat", "Gaming": "gaming", "Music": "music", "Movie": "movie", "Voice clarity": "voice_clarity"}
+PRESET_IDLIST = [PRESET_IDS[n] for n in AORDER]
+PRESET_NAMES = {i: n for n, i in PRESET_IDS.items()}
+CUSTOM_ID = "custom"
+DEG_TEXT = {"limiter_hard_clamp": "limiter is a hard clamp (soft limiter needs lsp-plugins-lv2)"}
+
+
+def preset_id(x):
+    """Id for an id or an English name (old state files hold names); 'custom' for anything else."""
+    x = str(x or "")
+    if x in PRESET_NAMES:
+        return x
+    return next((i for n, i in PRESET_IDS.items() if n.lower() == x.lower()), CUSTOM_ID)
+
+
+out = common.out
+
+
+run = common.run
+
+
+# ---- sinks
+def pactl_list(what):
+    """The pactl list as parsed json, or None when the sound server did not answer or the answer is not json.
+    stdout only: a warning pactl prints on stderr must never break the json."""
+    rc, txt = run(["pactl", "--format=json", "list", what], merge=False)
+    if rc != 0:
+        return None
+    try:
+        out_ = json.loads(txt)
+    except ValueError:
+        return None
+    return out_ if isinstance(out_, list) else None
+
+
+def pactl_json(what):
+    return pactl_list(what) or []
+
+
+def default_sink():
+    rc, txt = run(["pactl", "get-default-sink"])
+    return txt.strip() if rc == 0 else ""
+
+
+def pct(s):
+    vals = [v.get("value_percent", "0%").rstrip("%") for v in (s.get("volume") or {}).values()]
+    try:
+        return round(sum(int(v) for v in vals) / len(vals)) if vals else 0
+    except ValueError:
+        return 0
+
+
+def friendly(s):
+    """Same names as a person says them: PC audio, Yeti Nano, the Bluetooth device name."""
+    pr = s.get("properties") or {}
+    if any(p["name"] == HP for p in s.get("ports") or []):
+        return "PC audio"
+    if s["name"] == NODE:
+        return DESC
+    if pr.get("device.bus") == "bluetooth" or s["name"].startswith("bluez_"):
+        return pr.get("device.alias") or pr.get("bluez.alias") or pr.get("device.description") or s.get("description", s["name"])
+    d = s.get("description", s["name"])
+    for w in (" Analog Stereo", " Digital Stereo (IEC958)", " Stereo", " Analog Output"):
+        d = d.replace(w, "")
+    return d.strip() or s["name"]
+
+
+def kbps_of(props):
+    # a bitrate only when PipeWire/BlueZ publishes one (bits per second, or kbit/s): never a number made up from the codec name
+    for k in ("api.bluez5.bitrate", "api.bluez5.codec.bitrate", "api.bluez5.a2dp.bitrate"):
+        try:
+            v = float(props.get(k))
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            return int(round(v / 1000 if v >= 10000 else v))
+    return 0
+
+
+def sink_info(s, dflt):
+    ports = [{"n": p["name"], "d": p.get("description", ""), "type": p.get("type", ""), "avail": p.get("availability", "")}
+             for p in s.get("ports") or []]
+    return {"name": s["name"], "desc": s.get("description", s["name"]), "label": friendly(s), "vol": pct(s), "mute": bool(s.get("mute")),
+            "default": s["name"] == dflt, "ports": ports, "active_port": s.get("active_port") or "",
+            "chain": s["name"] == NODE, "alc": any(p["n"] == HP for p in ports),
+            "codec": str((s.get("properties") or {}).get("api.bluez5.codec") or ""),
+            "kbps": kbps_of(s.get("properties") or {})}
+
+
+def jack_of(sinks):
+    for s in sinks:
+        if s["alc"]:
+            hp = next(p for p in s["ports"] if p["n"] == HP)
+            return {"sink": s["name"], "plugged": hp["avail"] == "available", "known": hp["avail"] != "availability unknown"}
+    return None
+
+
+# ---- units
+def unit_active(u):
+    return run(["systemctl", "--user", "is-active", u])[1].strip() == "active"
+
+
+def sysd_install(unit, desc, execstart, ondemand=False):
+    """A user unit. Default: linked into default.target (like yeti-ctl auto), survives logout and reboot, Restart=always.
+    ondemand: started by hand only (no [Install], no link, Restart=no): a missing target never makes a restart loop, and
+    nothing starts it at login."""
+    path = os.path.join(UDIR, unit + ".service")
+    wants = os.path.join(UDIR, "default.target.wants", unit + ".service")
+    tail = "Restart=no\n" if ondemand else "Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+    text = (MARK + "\n[Unit]\nDescription=" + desc + "\nAfter=pipewire.service wireplumber.service\n\n"
+            "[Service]\nExecStart=" + execstart + "\n" + tail)
+    try:
+        old = open(path, encoding="utf-8").read()
+    except OSError:
+        old = ""
+    if old != text:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        common.write_atomic(path, text)
+    if ondemand:
+        if os.path.islink(wants):
+            os.unlink(wants)
+            old = ""
+    else:
+        os.makedirs(os.path.dirname(wants), exist_ok=True)
+        if not os.path.islink(wants):
+            os.symlink(path, wants)
+    if old != text:
+        run(["systemctl", "--user", "daemon-reload"])
+    if unit_active(unit) and old != text:
+        run(["systemctl", "--user", "stop", unit])
+    return run(["systemctl", "--user", "start", unit])
+
+
+def sysd_remove(unit):
+    wants = os.path.join(UDIR, "default.target.wants", unit + ".service")
+    if os.path.islink(wants):
+        os.unlink(wants)
+    run(["systemctl", "--user", "stop", unit])
+
+
+# ---- autoswitch (jack follower)
+def autoswitch_cmd(arg):
+    if arg == "status":
+        return out({"ok": True, "active": unit_active(JACK_UNIT), "unit": JACK_UNIT})
+    if arg == "on":
+        rc, txt = sysd_install(JACK_UNIT, "Rigset: headphone port follows the jack", "/usr/bin/python3 -I " + os.path.abspath(__file__) + " jack-run")
+        if rc != 0:
+            return out({"ok": False, "error": txt.strip()[:200]})
+        return out({"ok": True, "active": unit_active(JACK_UNIT), "unit": JACK_UNIT})
+    if arg == "off":
+        sysd_remove(JACK_UNIT)
+        return out({"ok": True, "active": False, "unit": JACK_UNIT})
+    out({"ok": False, "error": "autoswitch on|off|status"})
+
+
+def events():
+    """Yield once per burst of pactl subscribe events on cards, sinks or the server (0.3 s coalescing)."""
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    p = common.spawn(["pactl", "subscribe"], stdout=subprocess.PIPE)
+    fd = p.stdout.fileno()
+    try:
+        while True:
+            data = os.read(fd, 65536)
+            if not data:
+                return
+            while select.select([fd], [], [], 0.3)[0]:
+                more = os.read(fd, 65536)
+                if not more:
+                    return
+                data += more
+            if any(w in data for w in (b" on card ", b" on sink ", b" on server")):
+                yield
+    finally:
+        p.kill()
+        p.wait()
+
+
+def events_forever(on_down=None):
+    """events() that survives a refusing or dying sound server: retry with backoff 1, 2, 4 ... 30 s, never a tight loop.
+    on_down(delay) is called before each wait. After a wait it yields once, so the caller re-reads at once."""
+    delay = 1
+    again = False
+    while True:
+        t0 = time.monotonic()
+        if again:
+            yield
+        try:
+            for _ in events():
+                yield
+        except OSError:
+            pass
+        if time.monotonic() - t0 > 60:
+            delay = 1
+        if on_down:
+            on_down(delay)
+        time.sleep(delay)
+        delay = min(30, delay * 2)
+        again = True
+
+
+def chain_follow():
+    """Rebuild the chain when its saved config no longer matches the output (Bluetooth <-> wired). Never touches the default sink."""
+    if not chain_active():
+        return
+    v = load()
+    lv = lv2_status()
+    txt, _ = chain_conf(v["params"], v["target"], lv["present"] and not lv["missing"])
+    try:
+        cur = open(CONF, encoding="utf-8").read()
+    except OSError:
+        cur = ""
+    if cur != txt:
+        chain_apply(v)
+
+
+def jack_run():
+    common.die_with_parent()
+    last = None
+    while True:
+        for _ in _ticks():
+            sinks = [sink_info(s, "") for s in pactl_json("sinks")]
+            j = jack_of(sinks)
+            if not j:
+                continue
+            s = next(x for x in sinks if x["name"] == j["sink"])
+            if last is None:
+                last = j["plugged"]
+                continue
+            if j["plugged"] == last:
+                continue
+            last = j["plugged"]
+            chain_follow()
+            want = HP if last else LINE
+            if s["active_port"] != want and any(p["n"] == want for p in s["ports"]):
+                rc, txt = run(["pactl", "set-sink-port", s["name"], want])
+                print("jack %s -> port %s (%s)" % ("in" if last else "out", want, rc), file=sys.stderr, flush=True)
+
+
+def _ticks():
+    # one evaluation at start, then one per burst of events
+    yield
+    yield from events_forever()
+
+
+# ---- chain
+def lv2_status():
+    dirs = [d for d in os.environ.get("LV2_PATH", "").split(":") if d] + LV2_DIRS
+    bundle = next((os.path.join(d, "lsp-plugins.lv2") for d in dirs if os.path.isdir(os.path.join(d, "lsp-plugins.lv2"))), None)
+    res = {"present": bundle is not None, "missing": [], "package": "lsp-plugins-lv2"}
+    if not bundle:
+        return res
+    for plug, syms in LV2_PORTS.items():
+        txt = ""
+        try:
+            for fn in os.listdir(bundle):
+                if fn == plug + ".ttl":
+                    txt += open(os.path.join(bundle, fn), encoding="utf-8", errors="replace").read()
+        except OSError:
+            pass
+        if not txt:
+            res["missing"].append(plug)
+            continue
+        res["missing"] += ["%s:%s" % (plug, s) for s in syms if 'lv2:symbol "%s"' % s not in txt]
+    return res
+
+
+def defaults():
+    return {k: v[3] for k, v in ASPEC.items()}
+
+
+def validate(raw):
+    """(clean params, errors). Unknown key = error, out of range = error, nothing is silently clamped."""
+    p, errs = defaults(), []
+    for k, v in raw.items():
+        if k not in ASPEC:
+            errs.append("unknown parameter %s" % k)
+            continue
+        kind, lo, hi, _ = ASPEC[k]
+        if kind == "b":
+            if isinstance(v, str) and v.lower() in ("on", "off", "true", "false", "1", "0"):
+                v = v.lower() in ("on", "true", "1")
+            if not isinstance(v, (bool, int)):
+                errs.append("%s: on/off expected" % k)
+                continue
+            p[k] = bool(v)
+        else:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                errs.append("%s: number expected" % k)
+                continue
+            if not (lo <= f <= hi) or f != f:
+                errs.append("%s: %s outside %s..%s" % (k, v, lo, hi))
+                continue
+            p[k] = round(f, 3)
+    return p, errs
+
+
+def load():
+    try:
+        d = json.load(open(JSON, encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    params, errs = validate(d.get("params") or {})
+    if errs:
+        params = defaults()
+    shape = d.get("shape") if isinstance(d.get("shape"), dict) else {}
+    return {"preset": preset_id(d.get("preset", "flat")), "params": params, "target": d.get("target") or builtin_analog_sink(), "saved": d.get("saved") or "",
+            "shape": {k: bool(x) for k, x in shape.items()}}
+
+
+def save(v):
+    os.makedirs(SDIR, exist_ok=True)
+    tmp = "%s.%d.tmp" % (JSON, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(v, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, JSON)
+
+
+def lin(db):
+    return 10 ** (db / 20.0)
+
+
+def num(x):
+    return "%.6g" % x
+
+
+def ctl(d):
+    return "{ " + " ".join('"%s" = %s' % (k, num(v)) for k, v in d.items()) + " }"
+
+
+def sink_alias(target):
+    """The device name a sink shows (BlueZ alias), '' when unknown."""
+    for s in pactl_json("sinks"):
+        if s.get("name") == target:
+            pr = s.get("properties") or {}
+            return pr.get("device.alias") or pr.get("bluez.alias") or pr.get("device.description") or s.get("description", "")
+    return ""
+
+
+def open_eq(target):
+    """True for a Bluetooth headphone whose own EQ Linux cannot reach (devices.json audio.no_linux_eq, matched on the alias):
+    its sound is shaped here from the start, never locked and never bypassed."""
+    rx = _AUD.get("no_linux_eq") or []
+    return bool(rx) and target.startswith("bluez_") and any(re.search(x, sink_alias(target), re.I) for x in rx)
+
+
+def bypass_reason(target):
+    """'bluetooth' when the output is a Bluetooth headset (it has its own EQ), else ''. Name first, then the sink's device.bus."""
+    if open_eq(target):
+        return ""
+    if target.startswith("bluez_"):
+        return "bluetooth"
+    for s in pactl_json("sinks"):
+        if s.get("name") == target and (s.get("properties") or {}).get("device.bus") == "bluetooth":
+            return "bluetooth"
+    return ""
+
+
+def hp_device(v):
+    """The output the sound ends up on: the default sink, or the chain's target while the chain is the default."""
+    d = default_sink()
+    return v["target"] if d == NODE or not d else d
+
+
+def lock_state(v, dev=None):
+    """Bluetooth headphones have their own EQ: System audio leaves the sound alone unless 'shape here' is on for that device.
+    dev: judge this sink (the target asked for) instead of the current default."""
+    dev = dev or hp_device(v)
+    bt = bool(dev) and bypass_reason(dev) == "bluetooth"
+    shape = bool((v.get("shape") or {}).get(dev))
+    return {"device": dev, "bluetooth": bt, "shape": shape, "locked": bt and not shape}
+
+
+def locked_reply(v, dev=None):
+    ls = lock_state(v, dev)
+    if not ls["locked"]:
+        return None
+    return {"ok": False, "code": "locked", "error": "sound is set on the headphones; turn on 'Shape the sound here as well' to change it"}
+
+
+def chain_graph(p, target, lv2_ok):
+    """(specs, links, deg). The graph shape depends only on (Bluetooth or not, LSP present or not): every node is always there
+    and a preset only changes control values (a band at 0 dB, a limiter at its top ceiling pass the sound as it is), so a running chain
+    can take a new preset in place. specs: [(name, lv2 plugin or None, label, {control: value})]."""
+    specs, links, deg = [], [], []
+    bypass = bool(bypass_reason(target))
+    last = {}
+    for c in ("l", "r"):
+        prev = "ig_" + c
+        specs.append(("ig_" + c, None, "linear", {"Mult": lin(p["pre"]), "Add": 0.0}))
+        if not bypass:
+            specs.append(("bs_" + c, None, "bq_lowshelf", {"Freq": 80.0, "Q": 0.7, "Gain": p["bass"] if p["bass"] >= 0.05 else 0.0}))
+            links.append((prev, "bs_" + c)); prev = "bs_" + c
+            for i, (label, f, q) in enumerate(EQ_BANDS):
+                g = p["eq%d" % i] if p["eq_on"] and abs(p["eq%d" % i]) >= 0.05 else 0.0
+                n = "e%d_%s" % (i, c)
+                specs.append((n, None, label, {"Freq": f, "Q": q, "Gain": g}))
+                links.append((prev, n)); prev = n
+        last[c] = prev
+    og = {"l": min(1.0, 1.0 - p["bal"] / 100.0), "r": min(1.0, 1.0 + p["bal"] / 100.0)}
+    for c in ("l", "r"):
+        specs.append(("og_" + c, None, "linear", {"Mult": og[c], "Add": 0.0}))
+    flinks = ['{ output = "%s:Out" input = "%s:In" }' % a for a in links]
+    if lv2_ok:
+        specs.append(("lim", LSP + "limiter_stereo", None, {"th": lin(p["lim_ceil"]) if p["lim_on"] else 1.0}))
+        for c in ("l", "r"):
+            flinks.append('{ output = "%s:Out" input = "lim:in_%s" }' % (last[c], c))
+            flinks.append('{ output = "lim:out_%s" input = "og_%s:In" }' % (c, c))
+    else:
+        if p["lim_on"]:
+            deg.append("limiter_hard_clamp")
+        m = lin(p["lim_ceil"]) if p["lim_on"] else 1000.0
+        for c in ("l", "r"):
+            specs.append(("lim_" + c, None, "clamp", {"Min": -m, "Max": m}))
+            flinks.append('{ output = "%s:Out" input = "lim_%s:In" }' % (last[c], c))
+            flinks.append('{ output = "lim_%s:Out" input = "og_%s:In" }' % (c, c))
+    return specs, flinks, deg, bypass
+
+
+def chain_topo(target, lv2_ok):
+    return "bypass=%d lv2=%d target=%s" % (bool(bypass_reason(target)), bool(lv2_ok), target)
+
+
+def chain_conf(p, target, lv2_ok):
+    specs, flinks, deg, _ = chain_graph(p, target, lv2_ok)
+    nodes = []
+    for name, plug, label, c in specs:
+        if plug:
+            nodes.append('{ type = lv2 name = %s plugin = "%s" control = %s }' % (name, plug, ctl(c)))
+        else:
+            nodes.append("{ type = builtin name = %s label = %s control = %s }" % (name, label, ctl(c)))
+    txt = ("# generated by audio-ctl chain (io.github.sirallap.rigset): edit rigset-output.json, not this file\n# topo: %s\n"
+           "context.properties = { log.level = 0 }\n"
+           "context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert  support.* = support/libspa-support }\n"
+           "context.modules = [\n"
+           "  { name = libpipewire-module-rt args = { } flags = [ ifexists nofail ] }\n"
+           "  { name = libpipewire-module-protocol-native }\n"
+           "  { name = libpipewire-module-client-node }\n"
+           "  { name = libpipewire-module-adapter }\n"
+           "  { name = libpipewire-module-filter-chain\n    args = {\n"
+           '      node.description = "%s"\n      media.name = "%s"\n'
+           "      filter.graph = {\n        nodes = [\n          %s\n        ]\n        links = [\n          %s\n        ]\n"
+           '        inputs = [ "ig_l:In" "ig_r:In" ]\n        outputs = [ "og_l:Out" "og_r:Out" ]\n      }\n'
+           "      audio.rate = 48000\n      audio.channels = 2\n      audio.position = [ FL FR ]\n"
+           '      capture.props = { node.name = "%s" media.class = Audio/Sink audio.position = [ FL FR ] }\n'
+           '      playback.props = { node.name = "output.%s" node.passive = true target.object = "%s" node.dont-fallback = true audio.position = [ FL FR ] }\n'
+           "    }\n  }\n]\n") % (chain_topo(target, lv2_ok), DESC, DESC, "\n          ".join(nodes), "\n          ".join(flinks), NODE, NODE, target)
+    return txt, deg
+
+
+def sink_names():
+    return [s["name"] for s in pactl_json("sinks")]
+
+
+def builtin_analog_sink():
+    """First built-in analog output (PCI sound card), else empty: no machine-specific address is stored."""
+    for n in sink_names():
+        if n.startswith(_AUD["pci_sink_prefix"]) and n.endswith(_AUD["pci_sink_suffix"]):
+            return n
+    return ""
+
+
+def chain_active():
+    return unit_active(CHAIN_UNIT)
+
+
+def chain_status(extra=None):
+    v = load()
+    lv = lv2_status()
+    _, deg = chain_conf(v["params"], v["target"], lv["present"] and not lv["missing"])
+    byp = bypass_reason(v["target"])
+    r = {"ok": True, "active": chain_active(), "node": NODE, "present": NODE in sink_names(), "default": default_sink() == NODE,
+         "preset": v["preset"], "presets": PRESET_IDLIST, "preset_text": {PRESET_IDS[n]: n for n in AORDER}, "params": v["params"], "target": v["target"], "saved": v.get("saved") or "", "lv2": lv, "bypassed": bool(byp), "bypass_reason": byp, "lock": lock_state(v), "degraded": [{"id": d, "text": DEG_TEXT[d]} for d in deg],
+         "preset_params": {PRESET_IDS[n]: dict(defaults(), **APRESETS[n]) for n in AORDER}, "install": "sudo pacman -S --needed lsp-plugins-lv2"}
+    r.update(extra or {})
+    return r
+
+
+def chain_start(v):
+    lv = lv2_status()
+    txt, deg = chain_conf(v["params"], v["target"], lv["present"] and not lv["missing"])
+    os.makedirs(SDIR, exist_ok=True)
+    tmp = "%s.%d.tmp" % (CONF, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(txt)
+    os.replace(tmp, CONF)
+    # on-demand user unit: only 'chain on' (or a topology change while it runs) starts it; never at login, never in a restart loop
+    run(["systemctl", "--user", "stop", CHAIN_UNIT])
+    rc, msg = sysd_install(CHAIN_UNIT, "Rigset Output filter-chain (audio-ctl)", "/usr/bin/pipewire -c " + CONF, ondemand=True)
+    for _ in range(20):
+        if NODE in sink_names():
+            break
+        time.sleep(0.2)
+    # the default sink changes only from a UI click (set_default, chain on): never here
+    ok = rc == 0 and NODE in sink_names()
+    return ok, msg.strip()[:200]
+
+
+def conf_topo(path):
+    try:
+        for line in open(path, encoding="utf-8"):
+            if line.startswith("# topo: "):
+                return line[8:].strip()
+    except OSError:
+        pass
+    return None
+
+
+def chain_node_id():
+    rc, txt = run(["pw-dump"], timeout=10, merge=False)
+    try:
+        for o in json.loads(txt) if rc == 0 else []:
+            if o.get("type") == "PipeWire:Interface:Node" and (o.get("info", {}).get("props") or {}).get("node.name") == NODE:
+                return o["id"]
+    except (ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def chain_live(v):
+    """Push the saved parameters into the running chain with pw-cli (Props params): the node stays, the stream stays linked.
+    False if the running graph has another shape (then the caller restarts) or pw-cli refuses."""
+    lv = lv2_status()
+    lv2_ok = lv["present"] and not lv["missing"]
+    if conf_topo(CONF) != chain_topo(v["target"], lv2_ok):
+        return False
+    nid = chain_node_id()
+    if nid is None:
+        return False
+    specs, _, _, _ = chain_graph(v["params"], v["target"], lv2_ok)
+    pairs = " ".join('"%s:%s" %s' % (name, k, num(val)) for name, _, _, c in specs for k, val in c.items())
+    txt, _ = chain_conf(v["params"], v["target"], lv2_ok)
+    rc, _ = run(["pw-cli", "s", str(nid), "Props", "{ params = [ %s ] }" % pairs])
+    if rc != 0:
+        return False
+    tmp = "%s.%d.tmp" % (CONF, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(txt)
+    os.replace(tmp, CONF)
+    return True
+
+
+def chain_apply(v):
+    """New saved parameters while the chain runs: in place when the graph shape is the same, else restart. (ok, message)."""
+    if chain_live(v):
+        return True, ""
+    return chain_start(v)
+
+
+def chain_stop():
+    v = load()
+    # the chain is the default: give the sound back to the sink that was the default before it, not silence
+    names = sink_names()
+    dest = next((s for s in (v["saved"], v["target"]) if s and s != NODE and s in names), None)
+    if default_sink() == NODE and dest:
+        run(["pactl", "set-default-sink", dest])
+        # streams pinned to the chain sink do not follow the default: move them back too
+        rc, txt = run(["pactl", "list", "short", "sink-inputs"])
+        node_idx = next((str(s.get("index")) for s in pactl_json("sinks") if s.get("name") == NODE), None)
+        if rc == 0 and node_idx:
+            for line in txt.splitlines():
+                f = line.split("\t")
+                if len(f) > 1 and f[1] == node_idx:
+                    run(["pactl", "move-sink-input", f[0], dest])
+    sysd_remove(CHAIN_UNIT)
+    run(["systemctl", "--user", "reset-failed", CHAIN_UNIT])
+
+
+def chain_cmd(args):
+    sub = args[0] if args else "status"
+    rest = args[1:]
+    if sub == "status":
+        return out(chain_status())
+    if sub in ("set", "apply"):
+        upd = {}
+        for a in rest:
+            if "=" not in a:
+                return out({"ok": False, "error": "key=value expected: " + a})
+            k, val = a.split("=", 1)
+            upd[k] = val
+        v = load()
+        if locked_reply(v):
+            return out(locked_reply(v))
+        p, errs = validate(dict(v["params"], **upd))
+        if errs:
+            return out({"ok": False, "error": "; ".join(errs)})
+        v["params"], v["preset"] = p, CUSTOM_ID
+        save(v)
+        if chain_active():
+            ok, msg = chain_apply(v)
+            if not ok:
+                return out(chain_status({"ok": False, "error": "chain did not restart: " + (msg or "journalctl --user -u rigset-output")}))
+        return out(chain_status())
+    if sub == "preset":
+        # optional last word: the sink the page is for; the lock is judged on it, not on the current default
+        want = rest[-1] if len(rest) > 1 and rest[-1] in sink_names() else ""
+        name = " ".join(rest[:-1] if want else rest)
+        pid = preset_id(name)
+        hit = PRESET_NAMES.get(pid)
+        if not hit:
+            return out({"ok": False, "error": "presets: " + ", ".join(PRESET_IDLIST)})
+        v = load()
+        if locked_reply(v, want or None):
+            return out(locked_reply(v, want or None))
+        v["preset"], v["params"] = pid, dict(defaults(), **APRESETS[hit])
+        save(v)
+        if chain_active():
+            ok, msg = chain_apply(v)
+            if not ok:
+                return out(chain_status({"ok": False, "error": "chain did not restart: " + (msg or "journalctl --user -u rigset-output")}))
+        return out(chain_status())
+    if sub == "target":
+        if not rest or rest[0] == NODE or rest[0] not in sink_names():
+            return out({"ok": False, "error": "target must be an existing hardware sink"})
+        v = load()
+        v["target"] = v["saved"] = rest[0]
+        save(v)
+        if chain_active():
+            chain_start(v)
+        return out(chain_status())
+    if sub == "shape":
+        # 'Shape the sound here as well': per output device, saved; only for a Bluetooth output
+        if not rest or rest[0] not in ("on", "off"):
+            return out({"ok": False, "error": "chain shape on|off"})
+        v = load()
+        ls = lock_state(v)
+        if not ls["bluetooth"]:
+            return out({"ok": False, "error": "the output is not a Bluetooth headset"})
+        v.setdefault("shape", {})[ls["device"]] = rest[0] == "on"
+        save(v)
+        return out(chain_status())
+    if sub == "on":
+        # the toggle is the click that routes the sound: the current hardware default becomes target and is saved
+        v = load()
+        want = rest[0] if rest and rest[0] != NODE and rest[0] in sink_names() else ""
+        # the lock is judged on the sink the chain will end on (the one asked for), not on the current default
+        if locked_reply(v, want or None):
+            return out(locked_reply(v, want or None))
+        d = default_sink()
+        if d and d != NODE and d in sink_names():
+            # saved = the default right now (what off gives back); target = the sink asked for, else the same
+            v["target"], v["saved"] = want or d, d
+            common.prev_sink_write("chain", d)
+        elif want:
+            v["target"] = want
+            if not v["saved"]:
+                v["saved"] = want
+        elif not v["saved"]:
+            v["saved"] = v["target"]
+        save(v)
+        ok, msg = chain_start(v)
+        if ok:
+            run(["pactl", "set-default-sink", NODE])
+        return out(chain_status({} if ok else {"ok": False, "error": "chain did not start: " + (msg or "journalctl --user -u rigset-output")}))
+    if sub == "off":
+        chain_stop()
+        return out(chain_status())
+    out({"ok": False, "error": "chain status|on|off|preset NAME|set k=v..|target SINK|shape on|off"})
+
+
+# ---- plain sink controls
+def status():
+    d = default_sink()
+    raw = pactl_list("sinks")
+    if raw is None:
+        # not "no sinks": the page keeps what it shows and says the sound server is busy (an ok answer with an empty list wiped it)
+        return out({"ok": False, "code": "sound_server", "error": "busy: sound server did not answer"})
+    sinks = [sink_info(s, d) for s in raw]
+    out({"ok": True, "default": d, "sinks": sinks, "jack": jack_of(sinks), "chain": chain_status(),
+         "autoswitch": {"active": unit_active(JACK_UNIT), "unit": JACK_UNIT}})
+
+
+def set_default(name):
+    """The UI click "default SINK". A name that is not in the current sink list never reaches pactl:
+    fail with code no_sink and leave the default as it is (it only changes to what the user clicked)."""
+    if name not in sink_names():
+        return out({"ok": False, "code": "no_sink", "error": "sink not in the current list: %s" % name})
+    d = default_sink()
+    if d and d != NODE and d != name:
+        common.prev_sink_write("default", d)
+    return setter(["pactl", "set-default-sink", name])
+
+
+def setter(cmd):
+    rc, txt = run(cmd)
+    if rc != 0:
+        return out({"ok": False, "error": txt.strip()[:200]})
+    status()
+
+
+def meter(sink):
+    """Peak per channel (dBFS) of a sink's monitor, about 15 lines a second; parec at 8 kHz keeps it cheap."""
+    import array, signal
+    common.die_with_parent()
+    p = common.spawn(["parec", "-d", sink + ".monitor", "--format=s16le", "--rate=8000", "--channels=2", "--latency-msec=60"],
+                     stdout=subprocess.PIPE)
+    signal.signal(signal.SIGTERM, lambda *_: (p.terminate(), sys.exit(0)))
+    blk = 8000 * 4 // 15
+    blk -= blk % 4
+    buf = b""
+    try:
+        while True:
+            d = os.read(p.stdout.fileno(), 4096)
+            if not d:
+                return
+            buf += d
+            while len(buf) >= blk:
+                a = array.array("h")
+                a.frombytes(buf[:blk])
+                buf = buf[blk:]
+                pk = [max((abs(x) for x in a[c::2]), default=0) for c in (0, 1)]
+                out({"l": round(20 * math.log10(max(pk[0], 1) / 32768.0), 1), "r": round(20 * math.log10(max(pk[1], 1) / 32768.0), 1)})
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        p.kill()
+        p.wait()
+
+
+def watch():
+    """One subscriber per panel: a flock keeps a second watch out; it dies with the shell; a refusing server gives
+    a busy line (the page shows "Sound server busy") and a retry with backoff, never an empty page."""
+    import fcntl
+    common.die_with_parent()
+    os.makedirs(SDIR, exist_ok=True)
+    lock = open(os.path.join(SDIR, "audio-watch.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return out({"ok": False, "error": "busy: another watch is running"})
+    status()
+    for _ in events_forever(lambda d: out({"ok": False, "error": "busy: sound server busy", "retry": d})):
+        out({"ok": True, "event": "change"})
+
+
+def main(argv):
+    cmd = argv[0] if argv else "status"
+    a = argv[1:]
+    if cmd == "status":
+        return status()
+    if cmd == "chain":
+        return chain_cmd(a)
+    if cmd == "autoswitch":
+        return autoswitch_cmd(a[0] if a else "status")
+    if cmd == "jack-run":
+        return jack_run()
+    if cmd == "watch":
+        return watch()
+    if cmd == "meter" and len(a) == 1:
+        return meter(a[0])
+    if cmd == "port" and len(a) == 2:
+        return setter(["pactl", "set-sink-port", a[0], a[1]])
+    if cmd == "default" and len(a) == 1:
+        if a[0] != NODE and chain_active() and default_sink() == NODE and a[0] in sink_names():
+            # sound is routed through the chain: another output becomes where the chain ends, the default stays the chain
+            v = load()
+            v["target"] = v["saved"] = a[0]
+            save(v)
+            chain_start(v)
+            return status()
+        return set_default(a[0])
+    if cmd == "mute" and len(a) == 2 and a[1] in ("on", "off"):
+        return setter(["pactl", "set-sink-mute", a[0], "1" if a[1] == "on" else "0"])
+    if cmd == "vol" and len(a) == 2:
+        try:
+            n = max(0, min(100, int(a[1])))
+        except ValueError:
+            return out({"ok": False, "error": "number expected"})
+        return setter(["pactl", "set-sink-volume", a[0], "%d%%" % n])
+    out({"ok": False, "error": "status|port SINK PORT|vol SINK PCT|mute SINK on|off|default SINK|watch|chain ...|autoswitch on|off|status"})
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,39 @@
+{
+ "device": "prox",
+ "name": "Logitech PRO X",
+ "requirements": [
+  {
+   "id": "udev-prox",
+   "what": {
+    "en": "Permission to talk to the mouse",
+    "es": "Permiso para hablar con el ratón"
+   },
+   "check": [
+    "@hidraw-writable",
+    "046D:C094,046D:C09B,046D:C088,046D:C085,046D:C08C,046D:C099,046D:C098,046D:C095,046D:C087,046D:C090,046D:C086,046D:C091"
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/61-sirallap-rigset-prox.rules",
+      "source": "udev/61-sirallap-rigset-prox.rules"
+     }
+    ],
+    "trigger": [
+     "hidraw"
+    ],
+    "legacy": {
+     "path": "/etc/udev/rules.d/61-serallap-rigset.rules",
+     "after_all": [
+      "/etc/udev/rules.d/61-sirallap-rigset-mx-master.rules",
+      "/etc/udev/rules.d/61-sirallap-rigset-yeti.rules",
+      "/etc/udev/rules.d/61-sirallap-rigset-prox.rules"
+     ]
+    }
+   },
+   "undo": "log",
+   "level": "required"
+  }
+ ]
+}

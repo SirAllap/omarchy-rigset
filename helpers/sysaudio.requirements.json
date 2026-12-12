@@ -1,0 +1,101 @@
+{
+ "device": "sysaudio",
+ "name": "System audio",
+ "requirements": [
+  {
+   "id": "pkg-alsa-utils",
+   "what": {
+    "en": "Audio tools package (alsa-utils)",
+    "es": "Paquete de herramientas de audio (alsa-utils)"
+   },
+   "check": [
+    "@which",
+    "amixer"
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "alsa-utils"
+    ]
+   },
+   "undo": "log",
+   "level": "required",
+   "shared_key": "pkg:alsa-utils"
+  },
+  {
+   "id": "pkg-pipewire",
+   "what": {
+    "en": "Sound server package (pipewire)",
+    "es": "Paquete del servidor de sonido (pipewire)"
+   },
+   "check": [
+    [
+     "@which",
+     "pw-cli"
+    ],
+    [
+     "@which",
+     "pw-dump"
+    ]
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "pipewire"
+    ]
+   },
+   "undo": "log",
+   "level": "required"
+  },
+  {
+   "id": "pkg-pipewire-tools",
+   "what": {
+    "en": "Sound server tools (wireplumber, libpulse)",
+    "es": "Herramientas del servidor de sonido (wireplumber, libpulse)"
+   },
+   "check": [
+    [
+     "@which",
+     "wpctl"
+    ],
+    [
+     "@which",
+     "pactl"
+    ]
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "wireplumber",
+     "libpulse"
+    ]
+   },
+   "undo": "log",
+   "level": "required"
+  },
+  {
+   "id": "pkg-lsp-lv2",
+   "what": {
+    "en": "Voice effects package (lsp-plugins-lv2)",
+    "es": "Paquete de efectos de voz (lsp-plugins-lv2)"
+   },
+   "check": [
+    "@pkg",
+    "lsp-plugins-lv2"
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "lsp-plugins-lv2"
+    ]
+   },
+   "undo": "log",
+   "level": "optional",
+   "shared_key": "pkg:lsp-plugins-lv2",
+   "degrades": {
+    "en": "voice effects (de-esser, compressor, soft limiter) are off",
+    "es": "los efectos de voz (de-esser, compresor, limitador suave) quedan desactivados"
+   }
+  }
+ ]
+}

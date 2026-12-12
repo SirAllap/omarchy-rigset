@@ -1,0 +1,12 @@
+#!/usr/bin/python3
+"""Fake hyprctl for tests: `-j binds` prints a few binds like Omarchy's (Ctrl+Super+Space = Background switcher, Ctrl+Super+E = Emojis). Changes nothing."""
+import json, sys
+B = [(68, "SPACE", "Background switcher", "exec", "omarchy-menu-background"), (68, "E", "Emojis", "exec", "omarchy-launch-walker -m symbols"),
+     (64, "K", "Show key bindings", "exec", "omarchy-menu-keybindings"), (64, "RETURN", "Terminal", "exec", "xdg-terminal-exec"),
+     (64, "mouse:272", "Move window", "movewindow", ""), (65, "W", "Close window", "killactive", ""), (64, "1", "", "workspace", "1")]
+binds = [{"locked": False, "mouse": k.startswith("mouse"), "release": False, "repeat": False, "non_consuming": False, "has_description": bool(d), "modmask": m,
+          "submap": "", "key": k, "keycode": 0, "catch_all": False, "description": d, "dispatcher": x, "arg": a} for m, k, d, x, a in B]
+if sys.argv[1:] in (["-j", "binds"], ["binds", "-j"]):
+    print(json.dumps(binds))
+else:
+    sys.exit(1)

@@ -1,0 +1,65 @@
+{
+ "device": "monitor",
+ "name": "MSI MPG 321UX",
+ "requirements": [
+  {
+   "id": "pkg-ddcutil",
+   "what": {
+    "en": "Monitor control package (ddcutil)",
+    "es": "Paquete de control del monitor (ddcutil)"
+   },
+   "check": [
+    "@which",
+    "ddcutil"
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "ddcutil"
+    ]
+   },
+   "undo": "log",
+   "level": "required"
+  },
+  {
+   "id": "mod-i2c-dev",
+   "what": {
+    "en": "Screen bus driver (i2c-dev kernel module)",
+    "es": "Controlador del bus de pantalla (módulo i2c-dev del kernel)"
+   },
+   "check": [
+    "@file",
+    "/sys/module/i2c_dev"
+   ],
+   "apply": {
+    "kind": "manual",
+    "command": "sudo modprobe i2c-dev"
+   },
+   "undo": "none",
+   "level": "required"
+  },
+  {
+   "id": "pkg-usbutils",
+   "what": {
+    "en": "USB tools package (usbutils)",
+    "es": "Paquete de herramientas USB (usbutils)"
+   },
+   "check": [
+    "@which",
+    "lsusb"
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "usbutils"
+    ]
+   },
+   "undo": "log",
+   "level": "optional",
+   "degrades": {
+    "en": "finding the monitor by USB id falls back to DDC only",
+    "es": "encontrar el monitor por id USB queda solo con DDC"
+   }
+  }
+ ]
+}

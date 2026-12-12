@@ -1,0 +1,64 @@
+#!/usr/bin/env -S python3 -I
+"""DEV TOOL (not shipped, not run by Rigset). Prepare a cut-out device photo: defringe edges, crop to the alpha box, fit 1024 px, optional dimmed screen.
+Usage: photo-prep --box-table [FILE.png ...]  (no file: assets/art/*.png)  |  photo-prep SRC OUT [--dim x,y,x,y,x,y,x,y --dim-gain 0.55]   (needs pillow only)
+--dim: screen quad in SRC pixels (TL,TR,BR,BL); its pixels are darkened (--dim-gain) and desaturated (--dim-sat) so a bright wallpaper does not glow."""
+import sys, argparse, os, json
+from PIL import Image, ImageDraw, ImageFilter, ImageChops
+
+if len(sys.argv) > 1 and sys.argv[1] == "--box-table":
+    # photo-prep --box-table FILE.png ...   prints js/photobox.js: the opaque box (alpha > 50 %) of each photo as
+    # fractions of the file, the one size normalisation DevicePhoto/DevArt and tests/proportion_render.py share
+    # no FILE given: every PNG of assets/art/ (the approved drawings), so a regeneration keeps their entries
+    import glob
+    t = {}
+    files = sys.argv[2:] or sorted(glob.glob(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "assets", "art", "*.png")))
+    for f in files:
+        im = Image.open(f).convert("RGBA"); W, H = im.size
+        b = im.split()[3].point(lambda v: 255 if v > 127 else 0).getbbox()
+        t[os.path.basename(f)] = [round(b[0] / W, 4), round(b[1] / H, 4), round(b[2] / W, 4), round(b[3] / H, 4)]
+    print(".pragma library\n// opaque box of each device photo: [x0, y0, x1, y1] as fractions of the file. Made by helpers/photo-prep --box-table.\nvar BOX = " + json.dumps(t, indent=1))
+    sys.exit(0)
+ap = argparse.ArgumentParser()
+ap.add_argument("src"); ap.add_argument("out")
+ap.add_argument("--dim", default=""); ap.add_argument("--dim-gain", type=float, default=0.55); ap.add_argument("--dim-sat", type=float, default=1.0)
+ap.add_argument("--size", type=int, default=1024)
+a = ap.parse_args()
+
+im = Image.open(a.src).convert("RGBA")
+if a.dim:
+    q = [float(v) for v in a.dim.split(",")]
+    m = Image.new("L", im.size, 0)
+    ImageDraw.Draw(m).polygon(list(zip(q[0::2], q[1::2])), fill=255)
+    m = m.filter(ImageFilter.GaussianBlur(1.5))
+    r, g, b, al = im.split()
+    k = round(255 * a.dim_gain)
+    dark = Image.merge("RGB", [c.point(lambda v: v * k // 255) for c in (r, g, b)])
+    if a.dim_sat != 1.0:
+        dark = Image.blend(dark.convert("L").convert("RGB"), dark, a.dim_sat)   # 1 = keep colours, 0 = grey
+    rgb = Image.composite(dark, Image.merge("RGB", (r, g, b)), m)
+    im = Image.merge("RGBA", (*rgb.split(), al))
+# defringe: edge pixels (alpha < 1) take the colour of the opaque body, never brighter
+r, g, b, al = im.split()
+core = al.point(lambda v: 255 if v > 250 else 0)
+bl = lambda x: x.filter(ImageFilter.GaussianBlur(3))
+den = list(bl(core).getdata())
+chans = [list(bl(ImageChops.multiply(c, core)).getdata()) for c in (r, g, b)]
+orig = [list(c.getdata()) for c in (r, g, b)]
+ad = list(al.getdata())
+out = [[], [], []]
+for i, av in enumerate(ad):
+    d = den[i]
+    for c in range(3):
+        v = orig[c][i]
+        if 0 < av <= 250 and d > 5:
+            v = min(v, min(255, round(chans[c][i] * 255 / d)))
+        out[c].append(v)
+planes = []
+for c in range(3):
+    pl = Image.new("L", im.size); pl.putdata(out[c]); planes.append(pl)
+im = Image.merge("RGBA", (*planes, al))
+im = im.crop(al.getbbox())
+s = a.size / max(im.size)
+im = im.resize((round(im.width * s), round(im.height * s)), Image.LANCZOS)
+im.save(a.out, optimize=True)
+print(a.out, im.size)

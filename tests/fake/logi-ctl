@@ -1,0 +1,29 @@
+#!/usr/bin/python3
+"""Fake logi-ctl for tests: answers `master read` with 8 controls and `keys read` with the MX Keys Mini top row, logs every other call to $FAKE_LOG, touches no device."""
+import json, os, sys
+a = sys.argv[1:]
+C = [("0x0050", "Left button", 0), ("0x0051", "Right button", 0), ("0x0052", "Middle button", 1), ("0x0053", "Back", 1),
+     ("0x0056", "Forward", 1), ("0x00C3", "Gesture button", 1), ("0x00C4", "Mode shift", 1), ("0x00D7", "Virtual gesture button", 0)]
+ctl = [{"cid": c, "tid": c, "flags": 0x30 if r else 0, "group": 0, "name": n, "reprogrammable": bool(r), "divertable": bool(r), "reporting": 0, "remap": c} for c, n, r in C]
+out = {"ok": True, "device": "mx-master-3", "name": "MX Master 3", "fw": "fake", "controls": ctl, "remap_rules": {},
+       "hosts": {"count": 3, "current": 0}, "battery": {"pct": 70, "level": "High", "charging": False, "full": False}}
+K = [("0x00D1", "Easy-Switch 1", 0), ("0x00D2", "Easy-Switch 2", 0), ("0x00D3", "Easy-Switch 3", 0), ("0x0103", "Dictation", 1),
+     ("0x0108", "Emoji", 1), ("0x010A", "Screen capture", 1), ("0x011C", "Unknown key (0x011C)", 1), ("0x00E5", "Play/Pause", 1), ("0x00DE", "F lock", 0)]
+keys = {"ok": True, "device": "mx-keys-mini", "name": "MX Keys Mini", "fw": "fake", "remap_rules": {},
+        "controls": [{"cid": c, "tid": c, "flags": 0x30 if r else 0, "group": 0, "name": n, "reprogrammable": bool(r), "divertable": bool(r), "reporting": 0, "remap": c} for c, n, r in K],
+        "hosts": {"count": 3, "current": 0, "hosts": [{"name": "Orbit PC", "paired": True}, {"name": "Phone", "paired": True}, {"name": "", "paired": False}]},
+        "battery": {"pct": 80, "level": "High", "charging": False, "full": False}, "backlight": {"mode": "manual", "level": 3, "levels": 8, "dho": 2, "dhi": 2},
+        "fn": {"on": False}}
+
+
+def answer(a):
+    if a[1:2] != ["read"]:
+        with open(os.environ.get("FAKE_LOG", "/dev/null"), "a") as f:
+            f.write(" ".join(a) + "\n")
+        return {"ok": True, "set": "remap", "sent": "fake"}
+    return keys if a[0:1] == ["keys"] else out
+
+
+if a == ["serve"]:
+    sys.exit(2)   # no serve mode: the lane falls back to one process per request
+print(json.dumps(answer(a)))

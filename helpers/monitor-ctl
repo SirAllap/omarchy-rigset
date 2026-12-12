@@ -1,0 +1,487 @@
+#!/usr/bin/env -S python3 -I
+"""monitor-ctl: MSI MPG 321UX OLED monitor over DDC/CI (ddcutil). One JSON line out.
+
+  monitor-ctl detect                      find the monitor: {ok, found, bus, model, usb}
+  monitor-ctl read [--bus N] [--cached]   (--cached: last good read from the cache file, no ddcutil) brightness, contrast, colour preset, display mode, input (read only)
+  monitor-ctl set <name> <value> [--bus N]   name: brightness | contrast | preset | volume | mute | gain_r/g/b | black_r/g/b | reset50
+                                          reads first, writes, reads back; fails if the read-back differs
+
+Rules: only the settings above are ever written (reset50 = 50 to the six colour codes, nothing else). Input source (0x60), factory resets (0x04 0x05 0x06 0x08)
+and power (0xD6) are never sent, not even on request. DDC writes are at least 150 ms apart (across processes too).
+A code is offered only if getvcp answered for it: the capabilities string of this monitor is unreadable.
+The monitor's own USB controls (crosshair, game extras) need its USB-B upstream cable; without it they are
+reported as not reachable, never faked.
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402
+from common import fail, out  # noqa: E402
+
+MODEL_RE = re.compile(r"MPG ?321UX", re.I)
+MIN_GAP = 0.150                       # seconds between two DDC writes
+MSI_USB = "1462:7c91"                 # Mystic Light: not the monitor's own USB controller
+
+# name -> VCP code, kind (c = continuous 0-max, nc = list of values)
+SETTINGS = {
+    "brightness": {"vcp": 0x10, "kind": "c"},
+    "contrast": {"vcp": 0x12, "kind": "c"},
+    "preset": {"vcp": 0x14, "kind": "nc"},
+    "mode": {"vcp": 0xDC, "kind": "nc", "writable": False},
+    "volume": {"vcp": 0x62, "kind": "c"},
+    "mute": {"vcp": 0x8D, "kind": "nc"},                 # 1 muted, 2 unmuted (monitor's own list)
+    "gain_r": {"vcp": 0x16, "kind": "c"}, "gain_g": {"vcp": 0x18, "kind": "c"}, "gain_b": {"vcp": 0x1A, "kind": "c"},
+    "black_r": {"vcp": 0x6C, "kind": "c"}, "black_g": {"vcp": 0x6E, "kind": "c"}, "black_b": {"vcp": 0x70, "kind": "c"},
+}
+MUTE_VALUES = (1, 2)
+# "Reset to 50" writes 50 to exactly these six codes. The factory reset codes are never sent.
+RESET50 = ("gain_r", "gain_g", "gain_b", "black_r", "black_g", "black_b")
+# Write test on the real monitor over the display cable (2026-12-08, setvcp, 2.5 s settle, then getvcp):
+# - 0xDC (display mode): no value 0-7 changed it, it always stayed 2 "Mixed". Read only: never written, never offered.
+# - 0x14 (colour preset): the OSD has only 4 colour temperatures. Read value <- write code (values confirmed on the monitor OSD):
+#   4 Cool <- 8, 5 Normal <- 5, 6 Warm <- 4, 7 Customization <- 11. Any other read value (1, 10, 11...) is "Other (OSD)": shown, never written.
+PRESET_WRITE = {4: 8, 5: 5, 6: 4, 7: 11}
+SLEEP_MULT = "0.3"                   # ddcutil waits 30 % of its default between DDC steps (measured on real hardware; raise if a read-back lies)
+SETTLE = 0.3                          # seconds the monitor needs before a read-back is true
+READ_ONLY = {"input": 0x60}
+# read-only facts for the Picture strip and the Device tab: name -> VCP code
+INFO = {"refresh": 0xAE, "usage": 0xC0, "firmware": 0xC9, "controller": 0xC8, "panel": 0xB2, "vcp_version": 0xDF}
+PANELS = {1: "RGB vertical stripe", 2: "BGR vertical stripe", 3: "RGB horizontal stripe", 4: "BGR horizontal stripe"}
+CONTROLLERS = {0x12: "Novatek"}
+# VCP codes that must never be written
+NEVER = {0x04, 0x05, 0x06, 0x08, 0x60, 0xD6}
+# Value names = this monitor's own capabilities string ("ddcutil --bus 8 capabilities", read 2026-12-08), never guessed.
+# 0x14: the capabilities string lists 7 generic MCCS names, but the OSD shows only these 4 (measured live); the generic names are never shown.
+# 0xDC: 00 Standard, 01 Productivity, 02 Mixed, 03 Movie, 04 User defined. A write is also accepted only if the read-back matches.
+PRESETS = {4: "Cool", 5: "Normal", 6: "Warm", 7: "Customization"}
+OTHER = "Other (OSD)"
+MODES = {0: "Standard", 1: "Productivity", 2: "Mixed", 3: "Movie", 4: "User defined"}
+INPUTS = {0x0F: "DisplayPort 1", 0x10: "DisplayPort 2", 0x11: "HDMI 1", 0x12: "HDMI 2", 0x13: "HDMI 3", 0x1B: "USB-C"}
+NAMES = {"preset": PRESETS, "mode": MODES}
+
+LAST_WRITE = os.path.join(common.STATE_DIR, "monitor-last-write")
+CACHE = os.path.join(common.STATE_DIR, "monitor-last-read.json")
+
+
+def ddc(args, timeout=15):
+    """Run ddcutil: (returncode, text). Replaced by a fake in the tests."""
+    return common.run(["ddcutil", "--disable-dsa", "--sleep-multiplier", SLEEP_MULT] + args, timeout=timeout)
+
+
+RUN = ddc
+SLEEP = time.sleep
+NOW = time.monotonic
+
+
+def _parse_line(line):
+    """One terse getvcp line -> (code, {"cur", "max"}) or None.  VCP 10 C 100 100 / VCP 14 SNC x05 / VCP DF 2.1"""
+    m = re.match(r"\s*VCP\s+([0-9A-Fa-f]{2})\s+C\s+(\d+)\s+(\d+)\s*$", line)
+    if m:
+        return int(m.group(1), 16), {"cur": int(m.group(2)), "max": int(m.group(3))}
+    m = re.match(r"\s*VCP\s+([0-9A-Fa-f]{2})\s+(?:SNC|CNC)\s+x([0-9A-Fa-f]+)\s*$", line)
+    if m:
+        return int(m.group(1), 16), {"cur": int(m.group(2), 16), "max": None}
+    m = re.match(r"\s*VCP\s+([0-9A-Fa-f]{2})\s+(\d+)\.(\d+)\s*$", line)   # VCP DF 2.1
+    if m:
+        return int(m.group(1), 16), {"cur": (int(m.group(2)) << 8) | int(m.group(3)), "max": None}
+    return None
+
+
+def parse_vcp(text):
+    """`ddcutil --terse getvcp XX` -> {"cur": n, "max": n|None} or None."""
+    for line in str(text).splitlines():
+        r = _parse_line(line)
+        if r:
+            return r[1]
+    return None
+
+
+def parse_vcp_all(text):
+    """`ddcutil --terse getvcp A B C ...` -> {code: {"cur", "max"}} for every line that answered."""
+    res = {}
+    for line in str(text).splitlines():
+        r = _parse_line(line)
+        if r:
+            res[r[0]] = r[1]
+    return res
+
+
+def parse_detect(text):
+    """`ddcutil detect` -> [{bus, model, connector}]"""
+    out_, cur = [], None
+    for line in str(text).splitlines():
+        m = re.match(r"\s*I2C bus:\s+/dev/i2c-(\d+)", line)
+        if m:
+            cur = {"bus": int(m.group(1)), "model": "", "connector": ""}
+            out_.append(cur)
+        elif cur is not None:
+            m = re.match(r"\s*Model:\s+(.*?)\s*$", line)
+            if m:
+                cur["model"] = m.group(1)
+            m = re.match(r"\s*Monitor:\s*([^:]*):([^:]*):", line)  # terse: MFG:MODEL:SERIAL
+            if m and not cur["model"]:
+                cur["model"] = m.group(2).strip()
+            m = re.match(r"\s*DRM[_ ]connector:\s+(\S+)", line)
+            if m:
+                cur["connector"] = m.group(1)
+    return out_
+
+
+def usb_upstream():
+    """True when a monitor USB controller is on the bus. Only MSI's Mystic Light (1462:7c91) is there when the USB-B cable is missing."""
+    try:
+        rc, text = common.run(["lsusb"], timeout=5, merge=False)
+    except OSError:
+        return False
+    for line in text.splitlines():
+        m = re.search(r"ID ([0-9a-f]{4}:[0-9a-f]{4})", line, re.I)
+        if m and m.group(1).lower().startswith("1462:") and m.group(1).lower() != MSI_USB:
+            return True
+    return False
+
+
+NEG_CACHE = os.path.join(common.STATE_DIR, "monitor-detect-none.json")
+NEG_TTL = 600                         # seconds a "no monitor here" answer is trusted (also dropped when the display/i2c set changes)
+
+
+def have_ddcutil():
+    """Replaced by a fake in the tests."""
+    return shutil.which("ddcutil") is not None
+
+
+def hw_signature():
+    """What changes when a display is plugged or unplugged: the DRM connector states and the i2c nodes."""
+    sig = []
+    for f in sorted(glob.glob("/sys/class/drm/card*-*/status")):
+        try:
+            with open(f) as fh:
+                sig.append("%s=%s" % (f.split("/")[-2], fh.read().strip()))
+        except OSError:
+            pass
+    sig += [os.path.basename(f) for f in sorted(glob.glob("/dev/i2c-*"))]
+    return sig
+
+
+def _negative_fresh():
+    try:
+        with open(NEG_CACHE) as f:
+            c = json.load(f)
+        return (c.get("boot") == boot_id() and c.get("sig") == hw_signature() and 0 <= time.time() - float(c.get("at", 0)) < NEG_TTL)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _set_negative(none):
+    try:
+        if not none:
+            os.remove(NEG_CACHE)
+            return
+        common.ensure_state_dir()
+        try:
+            os.remove(POS_CACHE)
+        except OSError:
+            pass
+        common.write_atomic(NEG_CACHE, json.dumps({"at": time.time(), "boot": boot_id(), "sig": hw_signature()}))
+    except OSError:
+        pass
+
+
+POS_CACHE = os.path.join(common.STATE_DIR, "monitor-detect.json")
+
+
+def cached_detect():
+    """The monitor found earlier in this boot ({bus, model, connector}), so a scan does not pay `ddcutil detect` again."""
+    try:
+        with open(POS_CACHE) as f:
+            c = json.load(f)
+        d = c.get("d")
+        return d if c.get("boot") == boot_id() and isinstance(d, dict) and "bus" in d else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def find_bus():
+    """The monitor on the DDC bus, or None. `ddcutil detect` takes seconds, so it is skipped when ddcutil is not installed,
+    and a "not found" answer is remembered for NEG_TTL seconds (until a display or i2c node appears or goes)."""
+    if not have_ddcutil():
+        return None
+    if _negative_fresh():
+        return None
+    rc, text = RUN(["detect", "--terse"], timeout=30)
+    for d in parse_detect(text):
+        if MODEL_RE.search(d["model"]):
+            _set_negative(False)
+            try:
+                common.ensure_state_dir()
+                common.write_atomic(POS_CACHE, json.dumps({"boot": boot_id(), "d": d}))
+            except OSError:
+                pass
+            return d
+    _set_negative(True)
+    return None
+
+
+def getvcp(bus, code):
+    rc, text = RUN(["--bus", str(bus), "--terse", "getvcp", "%02X" % code])
+    return parse_vcp(text) if rc == 0 else None
+
+
+def getvcp_many(bus, codes):
+    """One ddcutil call for several codes: {code: {"cur", "max"}}. A code that does not answer is absent."""
+    rc, text = RUN(["--bus", str(bus), "--terse", "getvcp"] + ["%02X" % c for c in codes], timeout=30)
+    return parse_vcp_all(text)
+
+
+def read(bus):
+    """Every setting the page shows, in ONE ddcutil call. A code that does not answer is left out of `supported`."""
+    codes = [s["vcp"] for s in SETTINGS.values()] + [READ_ONLY["input"]] + list(INFO.values())
+    got = getvcp_many(bus, codes)
+    res = {"ok": True, "bus": bus, "supported": []}
+    for name, s in SETTINGS.items():
+        v = got.get(s["vcp"])
+        if v is None:
+            continue
+        res["supported"].append(name)
+        res[name] = v["cur"]
+        if v["max"] is not None:
+            res[name + "_max"] = v["max"]
+        if name in NAMES:
+            res[name + "_name"] = NAMES[name].get(v["cur"], OTHER if name == "preset" else "0x%02X" % v["cur"])
+    v = got.get(READ_ONLY["input"])
+    if v is not None:
+        res["input"] = v["cur"]
+        res["input_name"] = INPUTS.get(v["cur"], "0x%02X" % v["cur"])
+    res["writable"] = [n for n in res["supported"] if SETTINGS[n].get("writable", True)]
+    res["info"] = read_info(got)
+    res["preset_values"] = sorted(PRESET_WRITE)
+    res["usb"] = usb_upstream()
+    if res["supported"]:
+        save_cache(res)
+    return res
+
+
+def read_info(got):
+    """Read-only facts, only those the monitor answers: refresh (Hz), usage (hours), firmware, controller, panel, VCP version."""
+    info = {}
+    for name, code in INFO.items():
+        v = got.get(code)
+        if v is None:
+            continue
+        c = v["cur"]
+        if name == "refresh":
+            info[name] = "%.1f Hz" % (c / 100.0)
+        elif name == "usage":
+            info[name] = "%d h" % c
+        elif name in ("firmware", "vcp_version"):
+            info[name] = "%d.%d" % (c >> 8, c & 0xFF)
+        elif name == "controller":
+            info[name] = CONTROLLERS.get(c, "0x%02X" % c)
+        elif name == "panel":
+            info[name] = PANELS.get(c, "0x%02X" % c)
+    return info
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def cached_bus():
+    """The bus of the last good read, trusted only in the same boot (i2c numbers can move after a reboot)."""
+    c = load_cache()
+    return c.get("bus") if c and c.get("boot") == boot_id() else None
+
+
+def save_cache(res):
+    """The last good read, so the page can paint at once on the next open."""
+    try:
+        common.ensure_state_dir()
+        tmp = CACHE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(dict(res, read_at=time.time(), boot=boot_id()), f)
+        os.replace(tmp, CACHE)
+    except OSError:
+        pass
+
+
+def load_cache():
+    try:
+        with open(CACHE) as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) and r.get("ok") else None
+    except (OSError, ValueError):
+        return None
+
+
+def throttle():
+    """At least MIN_GAP since the last DDC write, by any process (the time lives in a file)."""
+    try:
+        with open(LAST_WRITE) as f:
+            last = float(f.read().strip() or 0)
+    except (OSError, ValueError):
+        last = 0
+    wait = MIN_GAP - (time.time() - last)
+    if 0 < wait <= MIN_GAP:
+        SLEEP(wait)
+
+
+def stamp():
+    try:
+        common.ensure_state_dir()
+        common.write_atomic(LAST_WRITE, repr(time.time()))
+    except OSError:
+        pass
+
+
+def write(bus, code, value):
+    if code in NEVER or code not in {s["vcp"] for s in SETTINGS.values() if s.get("writable", True)}:
+        raise ValueError("blocked: VCP 0x%02X is never written" % code)
+    throttle()
+    rc, text = RUN(["--bus", str(bus), "setvcp", "%02X" % code, str(value)])
+    stamp()
+    return rc == 0, text
+
+
+def readback(bus, code):
+    SLEEP(SETTLE)
+    return getvcp(bus, code)
+
+
+def cmd_reset50(bus):
+    """Write 50 to the six colour codes (RGB gain, black level) and nothing else, then ONE batched read-back of those six."""
+    for name in RESET50:
+        ok, text = write(bus, SETTINGS[name]["vcp"], 50)
+        if not ok:
+            return fail("io: setvcp failed: %s" % text.strip()[:120])
+    SLEEP(SETTLE)
+    got = getvcp_many(bus, [SETTINGS[n]["vcp"] for n in RESET50])
+    bad = [n for n in RESET50 if got.get(SETTINGS[n]["vcp"], {}).get("cur") != 50]
+    if bad:
+        return fail("read-back differs: %s did not take 50" % ", ".join(bad))
+    res = {"ok": True, "bus": bus, "set": "reset50"}
+    for n in RESET50:
+        res[n] = 50
+    patch_cache(res)
+    return res
+
+
+def patch_cache(res):
+    """Keep the cache true after a write without a full read: merge the new values in."""
+    c = load_cache()
+    if c and c.get("bus") == res.get("bus"):
+        c.update({k: v for k, v in res.items() if k not in ("set",)})
+        save_cache(c)
+
+
+def cmd_set(bus, name, raw):
+    """ONE setvcp, then ONE getvcp of that code. No detect, no pre-read, no full re-read: the page already knows the value."""
+    if name == "reset50":
+        return cmd_reset50(bus)
+    if name not in SETTINGS:
+        return fail("usage: set brightness|contrast|preset|mode|volume|mute|gain_*|black_*|reset50 <value>")
+    try:
+        value = int(raw, 0)
+    except ValueError:
+        return fail("usage: value is not a number: %s" % raw)
+    s = SETTINGS[name]
+    if not s.get("writable", True):
+        return fail("unsupported: %s is read only over the display cable" % name)
+    c = load_cache()
+    if c and c.get("bus") == bus and name not in c.get("supported", [name]):
+        return fail("unsupported: the monitor does not answer for %s" % name)
+    if s["kind"] == "c":
+        top = (c or {}).get(name + "_max") or 100
+        if not 0 <= value <= top:
+            return fail("usage: %s must be 0-%d" % (name, top))
+    elif name == "mute":
+        if value not in MUTE_VALUES:
+            return fail("usage: mute must be 1 (muted) or 2 (unmuted)")
+    elif value not in PRESET_WRITE:
+        return fail("usage: %s value %d is not one of %s" % (name, value, sorted(PRESET_WRITE)))
+    ok, text = write(bus, s["vcp"], PRESET_WRITE[value] if name == "preset" else value)
+    # ddcutil verifies its own way (write code = read code); here the write code of a preset differs, so only OUR read-back counts
+    after = readback(bus, s["vcp"])
+    if name == "mute" and (after is None or after["cur"] != value):    # the monitor can be slow to flip mute: one more look
+        SLEEP(SETTLE * 3)
+        after = getvcp(bus, s["vcp"])
+    if after is None or after["cur"] != value:
+        if not ok and after is None:
+            return fail("io: setvcp failed: %s" % text.strip()[:120])
+        return fail("read-back differs: asked %d, monitor says %s" % (value, after["cur"] if after else "nothing"))
+    res = {"ok": True, "bus": bus, "set": name, name: value}
+    if name in NAMES:
+        res[name + "_name"] = NAMES[name].get(value, "0x%02X" % value)
+    patch_cache(res)
+    return res
+
+
+def dispatch(args):
+    args = list(args)
+    bus = None
+    if "--bus" in args:
+        i = args.index("--bus")
+        try:
+            bus = int(args[i + 1])
+        except (IndexError, ValueError):
+            return fail("usage: --bus <number>")
+        del args[i:i + 2]
+    cmd = args[0] if args else ""
+    if cmd == "detect":
+        d = cached_detect() if have_ddcutil() else None
+        b = getvcp(d["bus"], SETTINGS["brightness"]["vcp"]) if d else None
+        if not b:                                       # nothing cached, or the cached bus no longer answers
+            d = find_bus()
+        if not d:
+            return {"ok": True, "found": False, "usb": usb_upstream()}
+        b = b or getvcp(d["bus"], SETTINGS["brightness"]["vcp"])
+        return {"ok": True, "found": True, "bus": d["bus"], "model": d["model"], "connector": d["connector"], "usb": usb_upstream(), "brightness": b["cur"] if b else -1}
+    if cmd in ("read", "set"):
+        if cmd == "read" and "--cached" in args:        # no ddcutil at all: the last good read, instantly
+            c = load_cache()
+            return dict(c, cached=True) if c else fail("no cache yet")
+        if cmd == "set" and len(args) != 3:
+            return fail("usage: set <name> <value>")
+        from_cache = False
+        if bus is None:
+            bus = cached_bus()                          # detect costs 5 s: only at the first run, after a reboot, or on failure
+            from_cache = bus is not None
+        for attempt in (0, 1):
+            if bus is None:
+                d = find_bus()
+                if not d:
+                    return fail("MPG321UX monitor not found on the DDC bus")
+                bus, from_cache = d["bus"], False
+            if cmd == "read":
+                r = read(bus)
+                ok = bool(r["supported"])
+            else:
+                r = cmd_set(bus, args[1], args[2])
+                e = str(r.get("error", ""))
+                ok = bool(r.get("ok")) or not (e.startswith("io:") or e.endswith("monitor says nothing"))   # only a silent bus is a dead bus
+            if ok or not from_cache:
+                return r
+            bus, from_cache = None, False               # the cached bus did not answer: detect once and retry
+        return r
+    return fail("usage: detect | read | set <name> <value> [--bus N]")
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        common.die_with_parent()
+        common.serve(dispatch)
+        return
+    res = dispatch(sys.argv[1:])
+    out(res, code=0 if res.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

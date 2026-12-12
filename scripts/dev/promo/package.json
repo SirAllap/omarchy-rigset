@@ -1,0 +1,24 @@
+{
+  "name": "rigset-promo",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Dev-only Remotion composition of the Rigset promo. Not shipped with the plugin.",
+  "scripts": {
+    "prep": "bash prep.sh",
+    "studio": "remotion studio src/index.ts",
+    "still": "remotion still src/index.ts Promo --browser-executable=/usr/bin/chromium",
+    "render": "bash render.sh full"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.549",
+    "@types/three": "0.170.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.549",
+    "three": "0.170.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "typescript": "5.9.3"
+  }
+}

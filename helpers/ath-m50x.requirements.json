@@ -1,0 +1,57 @@
+{
+ "device": "ath-m50x",
+ "name": "Audio-Technica ATH-M50xBT2",
+ "requirements": [
+  {
+   "id": "pkg-bluez-utils",
+   "what": {
+    "en": "Bluetooth tools package (bluez-utils)",
+    "es": "Paquete de herramientas Bluetooth (bluez-utils)"
+   },
+   "check": [
+    "@which",
+    "bluetoothctl"
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "bluez-utils"
+    ]
+   },
+   "undo": "log",
+   "level": "required",
+   "shared_key": "pkg:bluez-utils"
+  },
+  {
+   "id": "pkg-pipewire-audio",
+   "what": {
+    "en": "Sound tools packages (libpulse, pipewire)",
+    "es": "Paquetes de herramientas de sonido (libpulse, pipewire)"
+   },
+   "check": [
+    [
+     "@which",
+     "pactl"
+    ],
+    [
+     "@which",
+     "pw-dump"
+    ]
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "libpulse",
+     "pipewire"
+    ]
+   },
+   "undo": "log",
+   "level": "optional",
+   "shared_key": "pkg:pipewire-audio",
+   "degrades": {
+    "en": "codec and sound-output controls are off",
+    "es": "los controles de códec y salida de sonido quedan desactivados"
+   }
+  }
+ ]
+}

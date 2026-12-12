@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Per-keyboard system layout (Hyprland only; the keyboard itself is never written).
+#   kb-layout set <match> <xkb-code|system>   remember it and apply it now
+#   kb-layout apply                            re-apply every remembered choice (shell start)
+#   kb-layout get                              {"global": "us", "choices": {...}}
+set -euo pipefail
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/io.github.sirallap.rigset/kb-layouts.json"
+mkdir -p "$(dirname "$STATE")"
+[ -f "$STATE" ] || echo '{}' > "$STATE"
+global() { hyprctl getoption input:kb_layout -j | jq -r '.str // "us"'; }
+names() { hyprctl devices -j | jq -r --arg m "$1" '.keyboards[].name | select(contains($m))'; }
+put() {   # match code
+  local code="$2"; [ "$code" = system ] && code="$(global)"
+  case "$code" in (*[!a-z,]*|"") echo '{"ok":false,"error":"bad layout"}'; exit 1;; esac
+  local n; for n in $(names "$1"); do
+    hyprctl eval "hl.device({ name = \"$n\", kb_layout = \"$code\" })" >/dev/null
+  done
+}
+case "${1:-}" in
+  set)
+    m="${2:?match}"; c="${3:?layout}"
+    case "$m" in (*[!a-z0-9-]*) echo '{"ok":false,"error":"bad match"}'; exit 1;; esac
+    put "$m" "$c"
+    tmp="$(mktemp "$STATE.XXXX")"; jq --arg m "$m" --arg c "$c" '.[$m] = $c' "$STATE" > "$tmp" && mv "$tmp" "$STATE"
+    jq -c --arg g "$(global)" '{ok: true, global: $g, choices: .}' "$STATE" ;;
+  apply)
+    for m in $(jq -r 'keys[]' "$STATE"); do put "$m" "$(jq -r --arg m "$m" '.[$m]' "$STATE")"; done
+    echo '{"ok":true}' ;;
+  get|"")
+    jq -c --arg g "$(global)" '{ok: true, global: $g, choices: .}' "$STATE" ;;
+  *) echo '{"ok":false,"error":"usage"}'; exit 1 ;;
+esac

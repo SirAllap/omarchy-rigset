@@ -1,0 +1,37 @@
+Rigset (io.github.sirallap.rigset) is MIT licensed, see LICENSE. One third-party module is copied into this plugin
+(gpro-control, below, MIT, with its licence text). The other projects below are credited as interoperability references or runtime dependencies only.
+
+- libratbag (MIT): public description of the HID++ 2.0 onboard-profiles feature (0x8100) used as a reference
+  for the sector layout, CRC and write sequence in rigset-ctl. Copyright (c) the libratbag authors.
+- gpro-control (MIT, github.com/swylem/gpro-control, version 0.8.1, Copyright (c) 2026 Syed Wyle Mustafa): the HID++ transport
+  module `hidpp.py` is copied unchanged into helpers/gpro_control/ with its licence text (helpers/gpro_control/LICENSE) and
+  imported by rigset-ctl. The PRO X needs no separate install of it. Only hidpp.py is bundled; the rest of that project (tray, settings app) is not.
+- Solaar (GPL-2.0) and the public USB ID list (usb.ids): reference for Logitech product names and IDs (facts only). Referenced, not copied.
+- VIA and QMK documentation: public command set used by q3-ctl for the Keychron Q3.
+- Keychron Q3 key layout (js/q3keys.js): original. Standard ISO 75% geometry written by hand; the matrix positions come from the base layer our own Q3 reports over HID. No keyboard-definition data is copied.
+- Sony headset protocol (xm4-ctl): frame layouts were observed on a real WH-1000XM4; the open Gadgetbridge
+  project (AGPL-3.0) documents the same protocol and was consulted as an interoperability reference only.
+  Auto power off, air pressure and noise canceling optimizer frames follow the public Gadgetbridge Sony v1
+  protocol reference (and the Sony help guide) for naming; each was re-proved on a real unit, no code copied.
+- RNNoise and the LSP LV2 plugins: optional, loaded from the user's own install at run time, not shipped.
+
+- Icons: some paths in qml/Icon.qml follow Lucide (ISC License, Copyright (c) Lucide Contributors) and Feather
+  (MIT License, Copyright (c) 2013-2017 Cole Bemis). The ISC and MIT notices apply to those paths.
+- scripts/dev/promo/foley/*.wav: public domain (CC0) mouse, key and wheel sounds, used only by the promo film tool (developer only, not run by Rigset).
+- assets/rigset-logo.svg and the glow, shadow, dither and fade images are original work, MIT.
+
+Scope of the MIT licence: code and original assets (the logo and the glow, shadow, dither and fade images, and the key maps).
+The device drawings are NOT claimed as MIT.
+
+Device drawings: assets/art/*.png are stipple and outline drawings made by Rigset's own scripts by tracing reference photos
+of each product (dots and lines in alpha only, tinted in code). assets/sil/*.png are silhouettes computed from those drawings
+by scripts/dev/art_silhouettes.py. The reference photos were mostly the makers' own product photos. The one exception is the
+DH747 BCORNE keyboard, which was the author's own photo. No photo and no brand logo is in this repository.
+The drawings are representations, there only to show which device a page is for. If you hold rights in one of the photos and object, open an
+issue and the drawing is replaced.
+The script that turns a photo into the stipple art is not in this repository.
+If you add a product picture, use your own photo or a CC0 / CC-BY one and record file, source and licence here.
+Do not add vendor or retailer photos.
+
+Product names (Logitech, Sony, Sony Headphones Connect, Keychron, Blue, Yeti, MSI, Audio-Technica, HUAWEI, Epic Games, Omarchy) belong to their owners and are used only to name
+compatible devices. This plugin is not affiliated with or endorsed by them.

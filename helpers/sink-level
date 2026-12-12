@@ -1,0 +1,164 @@
+#!/usr/bin/env -S python3 -I
+"""sink-level: output level of the Bluetooth headphone sink, for the headphone tile backdrop.
+
+  sink-level [--stdout]   one json line ~12/s: {"ok":true,"level":0..1,"bands":[8 x 0..1],"sink":NAME,"active":BOOL}
+                          active = that sink is the default (or behind the default Rigset chain) and has a stream not corked
+                          {"ok":false} when no Bluetooth sink exists. Reads the PipeWire monitor of the sink
+                          (pw-record, stream.capture.sink), mono 16 kHz, so it costs almost nothing.
+Stops with SIGTERM or when stdout closes."""
+import json
+import math
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402
+
+RATE = 16000
+CHUNK = 1024                      # samples per json line (64 ms)
+FREQS = (60, 120, 250, 500, 1000, 2000, 4000, 7000)
+
+
+def pick_sink(default, names):
+    """The default sink if it is Bluetooth, else the first Bluetooth sink, else ''."""
+    bt = [n for n in names if n.startswith("bluez_output.")]
+    if default in bt:
+        return default
+    return bt[0] if bt else ""
+
+
+CHAIN = "rigset_output"           # the Rigset sound chain: when it is the default, the music reaches the headphones through it
+
+
+def parse_sinks(text):
+    """pactl list short sinks -> {name: index}"""
+    out = {}
+    for ln in text.splitlines():
+        c = ln.split("\t")
+        if len(c) > 1 and c[0].isdigit():
+            out[c[1]] = int(c[0])
+    return out
+
+
+def parse_inputs(text):
+    """pactl list sink-inputs -> {sink index: number of streams that are not corked (= playing)}"""
+    out = {}
+    sink = None
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("Sink Input #"):
+            sink = None
+        elif s.startswith("Sink:"):
+            sink = int(s.split(":")[1]) if s.split(":")[1].strip().isdigit() else None
+        elif s.startswith("Corked:") and sink is not None and s.endswith("no"):
+            out[sink] = out.get(sink, 0) + 1
+    return out
+
+
+def is_active(default, cur, sink_idx, playing):
+    """True only for the headphones that are the default sink (or sit behind the default Rigset chain) AND have a running stream."""
+    if not cur or cur not in sink_idx:
+        return False
+    if not playing.get(sink_idx[cur]):
+        return False
+    return default == cur or (default == CHAIN and bool(playing.get(sink_idx.get(CHAIN, -1))))
+
+
+def level_of(samples):
+    """RMS of s16 samples -> 0..1 (-55 dBFS is 0, -15 dBFS is 1)."""
+    if not samples:
+        return 0.0
+    rms = math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768.0
+    if rms < 1e-4:
+        return 0.0
+    return max(0.0, min(1.0, (20 * math.log10(rms) + 55) / 40))
+
+
+def bands_of(samples):
+    """Goertzel power at FREQS, each scaled to 0..1 against the RMS of the chunk (a spectrum shape, not dB)."""
+    n = len(samples)
+    if n == 0:
+        return [0.0] * len(FREQS)
+    out = []
+    for f in FREQS:
+        c = 2 * math.cos(2 * math.pi * f / RATE)
+        s1 = s2 = 0.0
+        for x in samples:
+            s0 = x + c * s1 - s2
+            s2, s1 = s1, s0
+        p = max(0.0, s1 * s1 + s2 * s2 - c * s1 * s2)
+        out.append(math.sqrt(p) / n / 32768.0 * 2)
+    top = max(out)
+    if top <= 0:
+        return [0.0] * len(FREQS)
+    # compress so a quiet band still shows: sqrt of the share of the loudest band
+    return [round(math.sqrt(v / top), 3) for v in out]
+
+
+def sinks():
+    def run(a):
+        try:
+            return subprocess.run(a, capture_output=True, text=True, timeout=3).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    short = run(["pactl", "list", "short", "sinks"])
+    names = [ln.split("\t")[1] for ln in short.splitlines() if "\t" in ln]
+    return run(["pactl", "get-default-sink"]).strip(), names, parse_sinks(short), parse_inputs(run(["pactl", "list", "sink-inputs"]))
+
+
+def emit(o):
+    sys.stdout.write(json.dumps(o, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    common.die_with_parent()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    proc = None
+    cur = ""
+    active = False
+    checked = 0.0
+    try:
+        while True:
+            now = time.monotonic()
+            if now - checked > 1.5 or (proc and proc.poll() is not None):
+                checked = now
+                default, names, idx, playing = sinks()
+                want = pick_sink(default, names)
+                active = is_active(default, want, idx, playing)
+                if want != cur or (proc and proc.poll() is not None):
+                    if proc:
+                        proc.kill()
+                        proc.wait()
+                        proc = None
+                    cur = want
+                    if cur:
+                        proc = common.spawn(
+                            ["pw-record", "-P", "{ stream.capture.sink = true node.dont-move = true node.dont-fallback = true }",
+                             "--target", cur, "--rate", str(RATE), "--channels", "1", "--format", "s16",
+                             "--latency", "1024", "--media-category", "Capture", "--raw", "-"],
+                            stdout=subprocess.PIPE)
+            if not proc:
+                emit({"ok": False})
+                time.sleep(2)
+                continue
+            buf = proc.stdout.read(CHUNK * 2)
+            if not buf or len(buf) < 2:
+                time.sleep(0.5)
+                continue
+            s = struct.unpack("<%dh" % (len(buf) // 2), buf[: len(buf) // 2 * 2])
+            lv = level_of(s)
+            emit({"ok": True, "level": round(lv, 3), "bands": bands_of(s) if lv > 0 else [0.0] * len(FREQS), "sink": cur, "active": active})
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        if proc:
+            proc.kill()
+
+
+if __name__ == "__main__":
+    main()

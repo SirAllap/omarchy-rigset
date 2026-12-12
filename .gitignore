@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+assets-local/
+*.before-*
+*.bak
+*.orig
+*.tmp
+.DS_Store
+*.swp
+.venv/
+scripts/dev/promo/node_modules/
+scripts/dev/promo/out/
+scripts/dev/promo/public/
+dist/
+docs/media/*.mp4

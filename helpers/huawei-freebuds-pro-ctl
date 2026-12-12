@@ -1,0 +1,378 @@
+#!/usr/bin/env -S python3 -I
+"""huawei-freebuds-pro-ctl: HUAWEI FreeBuds Pro (first generation, model T0003) over the Huawei SPP channel.
+One JSON line out, in the common.py shape: {"ok": true, ...} or {"ok": false, "error": "...", "code": "..."} (code from common.fail).
+
+  huawei-freebuds-pro-ctl detect              {ok, found, address}  BlueZ only (bluetoothctl), never opens the channel.
+  huawei-freebuds-pro-ctl read                {ok, features, <state>}  read only: opens RFCOMM channel 1, sends read requests, closes.
+  huawei-freebuds-pro-ctl set <name> <value>  {ok, set, <state>}  writes ONE setting, reads it back, answers the value read back.
+  huawei-freebuds-pro-ctl serve               persistent mode (common.serve): one JSON request per line.
+
+Protocol (Huawei SPP, as OpenFreebuds implements it, github.com/melianmiko/OpenFreebuds, openfreebuds/driver/huawei/):
+frame = 0x5A | LEN (2 bytes, big endian) | 0x00 | CMD (2 bytes) | TLV (type, length, value)... | CRC16/XMODEM (2 bytes, big endian)
+LEN = 1 + len(CMD + TLVs); the CRC covers every byte before it. A read request sends each parameter with an empty value.
+Every command below was named there and read-probed on a real T0003 (firmware 1.9.0.536) before it was used:
+  01 07  read  device info: 3 hardware, 7 firmware, 15 model
+  01 08  read  battery: 1 global %, 2 left/right/case %, 3 charging flags
+  2b 2a  read  noise control: param 1 = [level, mode]; mode 0 off, 1 cancelling, 2 awareness;
+               cancelling level 1 comfort, 0 normal, 2 ultra, 3 dynamic; awareness level 1 voice boost, 2 normal
+  2b 04  write noise control: param 1 = [mode, 0x00 for off else 0xFF] (mode) or [current mode, level] (level)
+  2b 11  read  wear sensor (pause when an earbud is taken out): param 1, 1 = on
+  2b 10  write wear sensor: param 1 = 1 | 0
+  2b 17  read  long-press action: param 1 left, 2 right; -1 off, 10 switch noise control
+  2b 16  write long-press action: one parameter per write (1 left, 2 right)
+Never sent: firmware, DFU, bootloader, factory reset, pairing, or any command not in the list above.
+Test seam: FBP_FAKE=1 answers the same frames from a simulated earbud (state under STATE_DIR); STUB_OFF=1 = off, STUB_LOG=<file> logs calls.
+"""
+import json
+import os
+import re
+import socket
+import sys
+import time
+
+here = os.path.dirname(os.path.realpath(__file__))
+for p in (here, os.path.join(here, "..", "..", "helpers"), os.path.join(here, "..", "..", "..", "helpers")):
+    if os.path.exists(os.path.join(p, "common.py")):
+        sys.path.insert(0, p)
+        break
+import common  # noqa: E402
+from common import fail, out  # noqa: E402
+
+NAME = "HUAWEI FreeBuds Pro"       # exact: the Pro 2/3/4 speak other variants of the protocol
+CHANNEL = 1
+FEATURES = ["mode", "level", "ambient", "wear", "touch"]
+MODES = {0: "off", 1: "anc", 2: "ambient"}
+LEVELS = {1: "comfort", 0: "normal", 2: "ultra", 3: "dynamic"}
+AWARE = {1: "voice", 2: "normal"}
+TOUCH = {-1: "off", 10: "noise"}
+SETTINGS = {"mode": list(MODES.values()), "level": list(LEVELS.values()), "ambient": list(AWARE.values()), "wear": [0, 1], "touch": list(TOUCH.values())}
+
+
+class Fail(Exception):
+    pass
+
+
+def rev(d):
+    return {v: k for k, v in d.items()}
+
+
+def _log(args):
+    if os.environ.get("STUB_LOG"):
+        with open(os.environ["STUB_LOG"], "a") as f:
+            f.write(" ".join(args) + "\n")
+
+
+def _fake():
+    return os.environ.get("FBP_FAKE") == "1"
+
+
+def _off():
+    return os.environ.get("STUB_OFF") == "1"
+
+
+# ---------------------------------------------------------------- frames
+def crc16(data):
+    s = 0
+    for b in data:
+        s ^= b << 8
+        for _ in range(8):
+            s = ((s << 1) ^ 0x1021) if s & 0x8000 else (s << 1)
+            s &= 0xFFFF
+    return s.to_bytes(2, "big")
+
+
+def encode(cmd, params):
+    body = bytes(cmd)
+    for t, v in params:
+        if isinstance(v, int):
+            v = v.to_bytes(1, "big", signed=True)
+        body += bytes([t, len(v)]) + v
+    head = b"Z" + (len(body) + 1).to_bytes(2, "big") + b"\x00" + body
+    return head + crc16(head)
+
+
+def frames(buf):
+    """Split a byte buffer into (cmd, {type: value}) frames; returns (frames, rest). Bad bytes are dropped."""
+    got = []
+    while buf:
+        if buf[0] != 0x5A:
+            buf = buf[1:]
+            continue
+        if len(buf) < 4:
+            break
+        n = int.from_bytes(buf[1:3], "big")
+        if len(buf) < n + 5:
+            break
+        f, buf = buf[:n + 5], buf[n + 5:]
+        if f[3] != 0 or crc16(f[:-2]) != f[-2:]:
+            continue
+        p, i = {}, 6
+        while i + 1 < n + 3:
+            t, ln = f[i], f[i + 1]
+            p[t] = f[i + 2:i + 2 + ln]
+            i += ln + 2
+        got.append((bytes(f[4:6]), p))
+    return got, buf
+
+
+# ---------------------------------------------------------------- the simulated earbud (tests only)
+FAKE_FILE = os.path.join(common.STATE_DIR, "huawei-freebuds-pro-fake.json")
+FAKE0 = {"anc": [0, 1], "wear": 1, "touch": [10, 10]}
+
+
+class FakeLink:
+    def __init__(self):
+        try:
+            with open(FAKE_FILE) as f:
+                self.st = dict(FAKE0, **json.load(f))
+        except (OSError, ValueError):
+            self.st = dict(FAKE0)
+        self.q = b""
+
+    def close(self):
+        common.ensure_state_dir()
+        common.write_atomic(FAKE_FILE, json.dumps(self.st))
+
+    def sendall(self, data):
+        for cmd, p in frames(data)[0]:
+            c, st = cmd.hex(), self.st
+            if c == "0107":
+                r = [(3, b"HL1SAKM_Ver.A"), (7, b"1.9.0.536"), (15, b"BTFT0003")]
+            elif c == "0108":
+                r = [(1, bytes([85])), (2, bytes([85, 84, 60])), (3, bytes(3))]
+            elif c == "2b2a":
+                r = [(1, bytes(st["anc"]))]
+            elif c == "2b04":
+                v = p.get(1, b"")
+                if len(v) == 2:     # 0xFF = "the mode's own level": normal for both modes (0 cancelling, 2 awareness)
+                    st["anc"] = [{0: 0, 1: 0, 2: 2}.get(v[0], 0) if v[1] == 0xFF else v[1], v[0]]
+                r = [(127, b"\x00\x00\x00\x00")]
+            elif c == "2b11":
+                r = [(1, bytes([st["wear"]]))]
+            elif c == "2b10":
+                st["wear"] = p.get(1, b"\x00")[0]
+                r = [(127, b"\x00\x00\x00\x00")]
+            elif c == "2b17":
+                r = [(1, st["touch"][0].to_bytes(1, "big", signed=True)), (2, st["touch"][1].to_bytes(1, "big", signed=True))]
+            elif c == "2b16":
+                for t in (1, 2):
+                    if t in p:
+                        st["touch"][t - 1] = int.from_bytes(p[t], "big", signed=True)
+                continue
+            else:
+                continue
+            self.q += encode(cmd, r)
+
+    def recv(self, n):
+        d, self.q = self.q[:n], self.q[n:]
+        if not d:
+            raise socket.timeout()
+        return d
+
+
+# ---------------------------------------------------------------- BlueZ side (no channel)
+def bz_info(addr):
+    rc, t = common.run(["bluetoothctl", "info", addr], 4, merge=False)
+    m = re.search(r"Battery Percentage: 0x[0-9a-f]+ \((\d+)\)", t)
+    return {"connected": "Connected: yes" in t, "battery": int(m.group(1)) if m else -1}
+
+
+def find():
+    """The connected FreeBuds Pro: its address, or "" (read only, BlueZ)."""
+    if _fake():
+        return "" if _off() else "AA:BB:CC:DD:EE:FF"
+    rc, t = common.run(["bluetoothctl", "devices", "Connected"], 4, merge=False)
+    for line in t.splitlines():
+        m = re.match(r"Device ((?:[0-9A-F]{2}:){5}[0-9A-F]{2}) (.*)", line.strip())
+        if m and m.group(2).strip() == NAME and bz_info(m.group(1))["connected"]:
+            return m.group(1)
+    return ""
+
+
+def pa_codec(addr):
+    if _fake():
+        return "AAC"
+    # the codec PipeWire negotiated: Active Profile of the card, described as "... codec AAC)"
+    rc, t = common.run(["pactl", "list", "cards"], 5, merge=False)
+    card = re.search(r"Name: bluez_card\." + addr.replace(":", "_") + r"\n(.*?)(?=\nCard #|\Z)", t, re.S)
+    if not card:
+        return ""
+    ap = re.search(r"Active Profile: (\S+)", card.group(1))
+    if not ap:
+        return ""
+    d = re.search(re.escape(ap.group(1)) + r": .*?codec ([^),]+)", card.group(1))
+    return d.group(1).strip() if d else ""
+
+
+# ---------------------------------------------------------------- the channel
+class Link:
+    def __init__(self, addr):
+        self.addr, self.buf, self.s = addr, b"", None
+
+    def __enter__(self):
+        if _fake():
+            self.s = FakeLink()
+            return self
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+        s.settimeout(6)
+        try:
+            s.connect((self.addr, CHANNEL))
+        except OSError as e:
+            s.close()
+            if e.errno in (16, 111, 98):    # EBUSY, ECONNREFUSED, EADDRINUSE
+                raise Fail("the earbuds channel is busy (another program holds it)")
+            raise Fail("the earbuds did not open their channel (%s)" % (e.strerror or e))
+        s.settimeout(0.2)
+        self.s = s
+        return self
+
+    def __exit__(self, *a):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+    def ask(self, cmd, params, timeout=3.0):
+        """Send one frame; wait for the answer with the same command id (other frames are notifications: skipped)."""
+        cmd = bytes.fromhex(cmd)
+        self.s.sendall(encode(cmd, params))
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                d = self.s.recv(1024)
+                if not d and not _fake():
+                    raise Fail("the earbuds closed the channel")
+                self.buf += d
+            except socket.timeout:
+                if _fake():
+                    break
+            got, self.buf = frames(self.buf)
+            for c, p in got:
+                if c == cmd:
+                    return p
+        raise Fail("no answer from the earbuds (%s)" % cmd.hex())
+
+    def tell(self, cmd, params):
+        """A write the device does not answer (2b 16): send it and give it a moment."""
+        self.s.sendall(encode(bytes.fromhex(cmd), params))
+        time.sleep(0.3)
+
+    def read_anc(self, st):
+        v = self.ask("2b2a", [(1, b""), (2, b"")]).get(1, b"")
+        if len(v) != 2:
+            raise Fail("odd noise-control answer: %s" % v.hex())
+        st["mode"] = MODES.get(v[1])
+        st.pop("level", None)
+        st.pop("ambient", None)
+        if v[1] == 1:
+            st["level"] = LEVELS.get(v[0])
+        elif v[1] == 2:
+            st["ambient"] = AWARE.get(v[0])
+        st["_anc"] = list(v)
+
+    def read_wear(self, st):
+        v = self.ask("2b11", [(1, b"")]).get(1, b"")
+        st["wear"] = v[0] if len(v) == 1 and v[0] in (0, 1) else None
+
+    def read_touch(self, st):
+        p = self.ask("2b17", [(1, b""), (2, b"")])
+        l, r = (int.from_bytes(p.get(t, b"\x00"), "big", signed=True) if len(p.get(t, b"")) == 1 else None for t in (1, 2))
+        st["touch"] = TOUCH.get(l) if l == r else None    # the page shows one value for both earbuds
+
+    def read_all(self):
+        st = {}
+        info = self.ask("0107", [(i, b"") for i in range(32)])
+        txt = lambda k: info.get(k, b"").decode("utf8", "replace").strip("\x00 ")
+        st["fw"], st["hw"], st["model"] = txt(7), txt(3), txt(15)
+        b = self.ask("0108", [(1, b""), (2, b""), (3, b"")])
+        if len(b.get(1, b"")) == 1:
+            st["battery"] = b[1][0]
+        if len(b.get(2, b"")) == 3:
+            st["battery_l"], st["battery_r"], st["battery_case"] = list(b[2])
+        st["charging"] = 1 if b"\x01" in b.get(3, b"") else 0
+        self.read_anc(st)
+        self.read_wear(st)
+        self.read_touch(st)
+        return st
+
+
+def public(st, addr):
+    st = {k: v for k, v in st.items() if not k.startswith("_") and v is not None}
+    st["codec"] = pa_codec(addr) or None
+    return dict({k: v for k, v in st.items() if v is not None}, ok=True, features=FEATURES, address=addr)
+
+
+def write(link, name, val):
+    st = {}
+    if name == "mode":
+        m = rev(MODES)[val]
+        link.ask("2b04", [(1, bytes([m, 0x00 if m == 0 else 0xFF]))])
+        link.read_anc(st)
+    elif name in ("level", "ambient"):
+        link.read_anc(st)
+        need = 1 if name == "level" else 2
+        if st["_anc"][1] != need:
+            raise Fail("not allowed now: switch to %s first" % ("noise cancelling" if need == 1 else "ambient"))
+        link.ask("2b04", [(1, bytes([need, (rev(LEVELS) if need == 1 else rev(AWARE))[val]]))])
+        link.read_anc(st)
+    elif name == "wear":
+        link.ask("2b10", [(1, int(val))])
+        link.read_wear(st)
+    elif name == "touch":
+        v = rev(TOUCH)[val]
+        link.tell("2b16", [(1, v)])
+        link.tell("2b16", [(2, v)])
+        link.read_touch(st)
+    if st.get(name) != val:
+        raise Fail("the earbuds did not take %s=%s (read back %s)" % (name, val, st.get(name)))
+    return st
+
+
+def dispatch(args):
+    args = list(args)
+    _log(args)
+    cmd = args[0] if args else ""
+    try:
+        if cmd == "detect":
+            a = find()
+            r = {"ok": True, "found": bool(a)}
+            if a:
+                r.update(address=a, name=NAME, battery=-1 if _fake() else bz_info(a)["battery"])
+            return r
+        if cmd == "read":
+            a = find()
+            if not a:
+                return fail("device not found")
+            with Link(a) as link:
+                return public(link.read_all(), a)
+        if cmd == "set":
+            if len(args) != 3:
+                return fail("usage: set <name> <value>")
+            name, raw = args[1], args[2]
+            if name not in SETTINGS:
+                return fail("unknown setting: %s" % name)
+            val = int(raw) if raw.lstrip("-").isdigit() else raw
+            if val not in SETTINGS[name]:
+                return fail("bad value for %s: %s" % (name, raw))
+            a = find()
+            if not a:
+                return fail("device not found")
+            with Link(a) as link:
+                write(link, name, val)
+                return dict(public(link.read_all(), a), set=name)
+    except Fail as e:
+        return fail(str(e))
+    return fail("unknown command: %s" % cmd)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        common.die_with_parent()
+        common.serve(dispatch)
+        return
+    res = dispatch(sys.argv[1:])
+    out(res, code=0 if res.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

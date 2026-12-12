@@ -1,0 +1,238 @@
+#!/usr/bin/env -S python3 -I
+"""rigset-remap: the host side of MX Master 3 button remaps to a keyboard key or a media key.
+
+  rigset-remap run [--dev all|master|keys] [--rules FILE] [--fake-events FILE] [--dry-run]
+
+Works on this PC only: the mouse does not store the action. The mouse is told to divert the button
+(HID++ 0x1B04, temporary flag, through logi-ctl's guarded sender), and this program turns the diverted
+press into a key press on a virtual keyboard (/dev/uinput). Rules: ~/.local/state/io.github.sirallap.rigset/remap.json,
+written by `logi-ctl master remap`. One process serves MX Master and MX Keys (default --dev all); the shell plugin (BarWidget.qml) owns it and keeps it running while any rule exists; when the mouse sleeps
+or the file changes it re-applies the divert. Nothing else is written to the mouse: no Easy-Switch
+(0x1814), no firmware (0x00C2/0x00C3), no persistent flag.
+--fake-events FILE: JSON list of pressed-CID lists, replayed instead of reading a device (tests).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import select
+import struct
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+
+def load_logi():
+    loader = importlib.machinery.SourceFileLoader("logi_ctl_mod", os.path.join(HERE, "logi-ctl"))
+    spec = importlib.util.spec_from_loader("logi_ctl_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# USB HID keyboard usage -> Linux evdev key code
+_LET = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44]
+USAGE_TO_EV = {0x04 + i: c for i, c in enumerate(_LET)}
+USAGE_TO_EV.update({0x1E + i: 2 + i for i in range(9)})
+USAGE_TO_EV[0x27] = 11
+USAGE_TO_EV.update({0x3A + i: 59 + i for i in range(10)})
+USAGE_TO_EV.update({0x44: 87, 0x45: 88, 0x28: 28, 0x29: 1, 0x2A: 14, 0x2B: 15, 0x2C: 57, 0x49: 110, 0x4A: 102, 0x4B: 104,
+                    0x4C: 111, 0x4D: 107, 0x4E: 109, 0x4F: 106, 0x50: 105, 0x51: 108, 0x52: 103})
+MOD_TO_EV = [(1, 29), (2, 42), (4, 56), (8, 125)]   # Ctrl Shift Alt Super
+MEDIA_TO_EV = {0xCD: 164, 0xB5: 163, 0xB6: 165, 0xB7: 166, 0xE2: 113, 0xE9: 115, 0xEA: 114}
+
+
+def key_codes(act):
+    """evdev codes to hold for an action (modifiers first), or [] when it cannot be sent."""
+    if act.get("kind") == "key":
+        k = USAGE_TO_EV.get(act.get("key"))
+        return [c for b, c in MOD_TO_EV if act.get("mod", 0) & b] + [k] if k else []
+    if act.get("kind") == "media":
+        k = MEDIA_TO_EV.get(act.get("code"))
+        return [k] if k else []
+    return []
+
+
+def diff_presses(prev, now):
+    """(pressed, released) CIDs between two diverted-button lists."""
+    return [c for c in now if c not in prev], [c for c in prev if c not in now]
+
+
+class Uinput:
+    def __init__(self):
+        import fcntl
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        w = lambda req, v: fcntl.ioctl(self.fd, req, v)
+        w(0x40045564, 1)   # UI_SET_EVBIT EV_KEY
+        for c in range(1, 249):
+            w(0x40045565, c)   # UI_SET_KEYBIT
+        setup = struct.pack("HHHH80sI", 3, 0x1209, 0x5247, 1, b"rigset-remap", 0)
+        w(0x405C5503, setup)   # UI_DEV_SETUP
+        w(0x5501, 0)           # UI_DEV_CREATE
+        time.sleep(0.2)
+
+    def key(self, code, down):
+        t = time.time()
+        for typ, c, v in ((1, code, 1 if down else 0), (0, 0, 0)):
+            os.write(self.fd, struct.pack("llHHi", int(t), int((t % 1) * 1e6), typ, c, v))
+
+
+class Fake:
+    def __init__(self):
+        self.log = []
+
+    def key(self, code, down):
+        self.log.append((code, down))
+
+
+def apply_rules(logi, d, rules, applied):
+    """Divert what has a rule, once per connection; returns the set of CIDs now diverted."""
+    want = {int(k, 16) for k, v in rules.items() if key_codes(v)}
+    for cid in sorted(want - applied):
+        logi.reprog_set(d, cid, 0x03, cid)
+    return want
+
+
+def handle(inj, rules, prev, now):
+    pressed, released = diff_presses(prev, now)
+    for cid in pressed:
+        for c in key_codes(rules.get("0x%04X" % cid, {})):
+            inj.key(c, True)
+    for cid in released:
+        for c in reversed(key_codes(rules.get("0x%04X" % cid, {}))):
+            inj.key(c, False)
+
+
+def parse_event(pkt, idx):
+    """A divertedButtonsEvent (feature 0x1B04 event 0): the CIDs held now, or None."""
+    if len(pkt) < 6 or pkt[0] not in (0x10, 0x11) or pkt[2] != idx or (pkt[3] >> 4) != 0:
+        return None
+    out = []
+    for i in range(4, min(len(pkt), 12) - 1, 2):
+        c = (pkt[i] << 8) | pkt[i + 1]
+        if c:
+            out.append(c)
+    return out
+
+
+def write_status(dev, active, reason=""):
+    """~/.local/state/io.github.sirallap.rigset/remap-status.json: {"keys": {"active": bool, "reason": str}}, for the page."""
+    f = os.path.join(os.path.dirname(logi_mod().remap_file("master")), "remap-status.json")
+    with _lock:
+        try:
+            st = json.load(open(f))
+        except (OSError, ValueError):
+            st = {}
+        st[dev] = {"active": active, "reason": reason}
+        try:
+            tmp = "%s.tmp%d" % (f, os.getpid())
+            with open(tmp, "w") as fh:
+                json.dump(st, fh)
+            os.replace(tmp, f)
+        except OSError:
+            pass
+
+
+_lock = threading.Lock()
+_logi = []
+
+
+def logi_mod():
+    if not _logi:
+        _logi.append(load_logi())
+    return _logi[0]
+
+
+def listen(logi, dev, inj, stop):
+    """One device: wait for rules, divert, turn presses into keys. Nobody diverts while the rules file is empty."""
+    rules_file = logi.remap_file(dev)
+    while not stop.is_set():
+        if not any(key_codes(v) for v in logi.remap_rules(dev).values()):
+            write_status(dev, False, "no rule")
+            stop.wait(2)
+            continue
+        d = None
+        applied = set()
+        try:
+            d = logi.Dev(logi.DEVICES[dev])
+            d.resolve([0x1B04])
+            idx = d.idx.get(0x1B04)
+            if not idx:
+                raise logi.Fail("no reprogrammable controls")
+            rules, mt, prev = {}, 0, []
+            write_status(dev, True)
+            while not stop.is_set():
+                m = os.path.getmtime(rules_file) if os.path.exists(rules_file) else 0
+                if m != mt:
+                    mt, rules = m, logi.remap_rules(dev)
+                    new = {int(k, 16) for k, v in rules.items() if key_codes(v)}
+                    for cid in applied - new:   # rule dropped: give the button back
+                        logi.reprog_set(d, cid, 0x02, cid)
+                    applied = apply_rules(logi, d, rules, applied)
+                    if not new:
+                        break
+                if select.select([d.fd], [], [], 1.0)[0]:
+                    now = parse_event(os.read(d.fd, 64), idx)
+                    if now is not None:
+                        handle(inj, rules, prev, now)
+                        prev = now
+        except (logi.Fail, OSError) as e:
+            write_status(dev, False, str(e) or "device not reachable")
+            stop.wait(3)
+        finally:
+            if d is not None:
+                for cid in applied:   # a diverted button is dead without us
+                    try:
+                        logi.reprog_set(d, cid, 0x02, cid)
+                    except (logi.Fail, OSError):
+                        pass
+                d.close()
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] != "run":
+        print(__doc__)
+        return 1
+    dev = argv[argv.index("--dev") + 1] if "--dev" in argv else "all"
+    if dev not in ("master", "keys", "all"):
+        print(__doc__)
+        return 1
+    logi = logi_mod()
+    if "--fake-events" in argv:
+        fake = json.load(open(argv[argv.index("--fake-events") + 1]))
+        rules_file = argv[argv.index("--rules") + 1] if "--rules" in argv else logi.remap_file(dev if dev != "all" else "master")
+        inj, prev = Fake(), []
+        rules = json.load(open(rules_file))
+        for now in fake:
+            handle(inj, rules, prev, now)
+            prev = now
+        print(json.dumps({"ok": True, "keys": inj.log}))
+        return 0
+    import signal
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    try:
+        inj = Uinput()
+    except OSError as e:
+        for n in (("master", "keys") if dev == "all" else (dev,)):
+            write_status(n, False, "/dev/uinput: %s" % (e.strerror or e))
+        print("not active: /dev/uinput: %s" % e, file=sys.stderr)
+        return 2
+    ts = [threading.Thread(target=listen, args=(logi, n, inj, stop), daemon=True)
+          for n in (("master", "keys") if dev == "all" else (dev,))]
+    for t in ts:
+        t.start()
+    while not stop.is_set():
+        stop.wait(1)
+    for t in ts:
+        t.join(5)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

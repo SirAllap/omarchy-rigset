@@ -1,0 +1,31 @@
+{
+ "device": "dh747-bcorne",
+ "name": "DH747 BCORNE",
+ "requirements": [
+  {
+   "id": "udev-dh747-bcorne",
+   "what": {
+    "en": "Permission to talk to the keyboard",
+    "es": "Permiso para hablar con el teclado"
+   },
+   "check": [
+    "@hidraw-writable",
+    "6401:45D4"
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/61-sirallap-rigset-dh747-bcorne.rules",
+      "source": "udev/61-sirallap-rigset-dh747-bcorne.rules"
+     }
+    ],
+    "trigger": [
+     "hidraw"
+    ]
+   },
+   "undo": "log",
+   "level": "required"
+  }
+ ]
+}

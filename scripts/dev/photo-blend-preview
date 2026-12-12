@@ -1,0 +1,67 @@
+#!/usr/bin/env -S python3 -I
+"""DEV TOOL (not shipped, not run by Rigset): CPU port of shaders/photoblend.frag, for before/after crops where no GPU window is available.
+Usage: photo-blend-preview OUT_PREFIX asset.png [asset.png ...]   (needs numpy + pillow)
+Writes OUT_PREFIX-<name>.png: edge crop at 2x, raw | blended, on a dark panel."""
+import sys, os
+import numpy as np
+from PIL import Image
+
+PANEL = np.array([0x14, 0x14, 0x1a]) / 255.0
+ACCENT = np.array([0x7a, 0xa2, 0xff]) / 255.0
+GAIN, SAT, MULT, RIM, FEATHER = 0.86, 1.08, 0.22, 0.10, 1.0   # keep equal to Th.photo*
+
+
+def blend(rgba, w=1.0):
+    a = rgba[..., 3:]
+    rgb = rgba[..., :3]
+    prem = rgb * a
+    def sh(img, dy, dx):
+        return np.roll(np.roll(img, dy, 0), dx, 1)
+    mn, sm = a.copy(), a.copy()
+    unp = lambda p, q: np.where(q > 0.001, p / np.maximum(q, 0.001), 0)
+    ci, wi = rgb * a ** 3, a ** 3
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            na, np_ = sh(a, dy, dx), sh(prem, dy, dx)
+            mn = np.minimum(mn, na); sm = sm + na
+            ci = ci + unp(np_, na) * na ** 3; wi = wi + na ** 3
+    mean = sm / 9
+    ss = lambda e0, e1, x: (lambda t: t * t * (3 - 2 * t))(np.clip((x - e0) / (e1 - e0), 0, 1))
+    edge = 1 - ss(0.55, 1.0, mn)
+    a2 = a * ss(0.2, 0.9, 0.5 * mn + 0.5 * mean)
+    inner = ci / np.maximum(wi, 1e-4)
+    col = np.where(wi > 1e-4, rgb + (np.minimum(rgb, inner * 1.02) - rgb) * edge, rgb)
+    col = np.where(wi > 1e-4, col + (inner - col) * edge * 0.6, col)
+    l = (col * np.array([0.2126, 0.7152, 0.0722])).sum(-1, keepdims=True)
+    col = (l + (col - l) * SAT) * GAIN
+    hue = PANEL / PANEL.max()
+    col = col + (col * hue - col) * MULT
+    col = np.clip(col + ACCENT * RIM * edge * a2, 0, 1)
+    return col, a2
+
+
+def over(col, a):
+    bg = np.ones(col.shape) * PANEL
+    return np.clip(col * a + bg * (1 - a), 0, 1)
+
+
+def main():
+    out = sys.argv[1]
+    for f in sys.argv[2:]:
+        im = np.asarray(Image.open(f).convert("RGBA")).astype(float) / 255
+        h, w = im.shape[:2]
+        raw = over(im[..., :3], im[..., 3:])
+        col, a2 = blend(im)
+        new = over(col, a2)
+        # crop: top-left quarter edge region with the most edge
+        y0, x0 = int(h * 0.08), int(w * 0.25)
+        cs = 160
+        crop = lambda x: x[y0:y0 + cs, x0:x0 + cs]
+        pair = np.concatenate([crop(raw), np.ones((cs, 6, 3)) * 0.5, crop(new)], 1)
+        img = Image.fromarray((pair * 255).astype("uint8")).resize((pair.shape[1] * 2, cs * 2), Image.NEAREST)
+        img.save("%s-%s.png" % (out, os.path.splitext(os.path.basename(f))[0]))
+
+
+main()

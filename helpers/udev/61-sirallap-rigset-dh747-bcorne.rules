@@ -1,0 +1,2 @@
+# Rigset: let the logged-in user talk to the DH747 BCORNE (Vial raw HID: knob, lighting, layers, macros), no group change needed.
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0003:6401:45D4.*", TAG+="uaccess"

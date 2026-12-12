@@ -1,0 +1,635 @@
+#!/usr/bin/env -S python3 -I
+"""Per-device host requirements: what a device needs on this computer before Rigset can drive it (docs/requirements.md).
+
+Each device owns helpers/<device>.requirements.json (schema: helpers/requirements_schema.py; an empty list = no host needs).
+A requirement is {id, what {en,es}, check, apply, undo, level required|optional, shared_key?, degrades?}. The runner calls one of them a "step".
+  check   argv list (or a list of them: all must pass), exit 0 = ok. A first word "@probe" runs a built-in read-only probe (PROBES) in this process.
+  apply   {"kind": "file" (udev fragment) | "pkg" | "user" (download, no password) | "group" | "manual"}.
+  undo    "log" (reverse exactly what the log says) or "none" (manual).
+
+  rigset-setup check [DEVICE...]                   read-only, one JSON object
+  rigset-setup apply DEVICE                        ALL missing automatic requirements of the device, ONE pkexec prompt (only on the user's click)
+  rigset-setup undo DEVICE [STEP] [--detected a,b] reverse the logged entries (one prompt); a shared step stays while another detected device lists it
+  rigset-setup log                                 the log, active entries only
+  rigset-setup _root apply-all|undo-all ...        the part pkexec runs as root (not for people)
+
+Log: ~/.local/state/io.github.sirallap.rigset/setup-log.jsonl, one JSON line per apply or undo:
+  {ts, device, step, shared_key, files_written, files_replaced [{path, backup, removed?}], user_files_written, group_added, pkgs_installed, user, undo?}
+"""
+import glob
+import hashlib
+import io
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import common  # noqa: E402
+import requirements_schema as schema  # noqa: E402
+
+PYTHON = "/usr/bin/python3"
+RULES_DIR = "/etc/udev/rules.d"
+RULE_NAME = schema.RULE         # only our own fragments, ever
+PKG_NAME = schema.PKG
+GROUP_NAME = re.compile(r"^[a-z_][a-z0-9_-]*$")
+SUBSYSTEMS = ("hidraw", "input", "misc")
+ROOT_KINDS = ("file", "pkg", "group")     # these need the one pkexec prompt; "user" and "manual" never do
+MAX_DOWNLOAD = 80 * 1024 * 1024
+
+
+def _run(argv, timeout=60):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout + r.stderr
+    except Exception as e:
+        return 1, str(e)
+
+
+def _kv(path):
+    kv = {}
+    try:
+        with open(path) as fh:
+            for l in fh:
+                if "=" in l:
+                    k, v = l.rstrip("\n").split("=", 1)
+                    kv[k] = v
+    except OSError:
+        pass
+    return kv
+
+
+def _read(path):
+    with open(path) as fh:
+        return fh.read()
+
+
+def _fetch(url, timeout=120):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as r:      # nosec: https only, checked against a pinned sha256 by the caller
+        data = r.read(MAX_DOWNLOAD + 1)
+    if len(data) > MAX_DOWNLOAD:
+        raise OSError("download too large")
+    return data
+
+
+class Setup:
+    def __init__(self, manifests=HERE, state_dir=None, root="", run=_run, elevate=_run, sysfs="/sys", devdir="/dev",
+                 groups=None, user=None, fetch=_fetch, sleep=time.sleep, home=None):
+        self.manifests = manifests
+        self.state = state_dir or common.STATE_DIR
+        self.root = root            # prefix for /etc (tests point it at a temp dir)
+        self.run = run              # (argv) -> (rc, text); the only way a command leaves this program
+        self.elevate = elevate      # same, for the pkexec call
+        self.fetch, self.sleep = fetch, sleep
+        self.home = home or os.path.expanduser("~")
+        self.sysfs, self.devdir = sysfs, devdir
+        self.groups = groups
+        self.why = ""               # last probe's plain reason for a failed check
+        self.user = user or pwd.getpwuid(os.getuid()).pw_name
+        self.log_path = os.path.join(self.state, "setup-log.jsonl")
+        self.backup_dir = os.path.join(self.state, "setup-backup")
+
+    # ------------------------------------------------------------------ manifests
+    def load(self):
+        out = {}
+        for p in sorted(glob.glob(os.path.join(self.manifests, "*.requirements.json"))):
+            try:
+                with open(p) as fh:
+                    m = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not schema.validate(m, os.path.basename(p)[:-len(".requirements.json")]):
+                out[m["device"]] = m
+        return out
+
+    @staticmethod
+    def reqs(m):
+        return m["requirements"]
+
+    def _tilde(self, p):
+        return self.home + p[1:] if p.startswith("~/") else p
+
+    # ------------------------------------------------------------------ probes (read only)
+    def _hidraw_nodes(self):
+        for u in sorted(glob.glob(os.path.join(self.sysfs, "class/hidraw/hidraw*/device/uevent"))):
+            n = u.split("/")[-3]
+            yield os.path.join(self.devdir, n), _kv(u)
+
+    def p_hidraw_writable(self, ids):
+        """Every hidraw node of these VID:PID is read-write for this user (none present = nothing to do = ok)."""
+        want = [i.upper() for i in ids.split(",")]
+        for node, kv in self._hidraw_nodes():
+            hid = kv.get("HID_ID", "").upper().split(":")
+            if len(hid) == 3 and "%s:%s" % (hid[1][-4:], hid[2][-4:]) in want and not os.access(node, os.R_OK | os.W_OK):
+                return False
+        return True
+
+    def p_hidraw_ble_writable(self, name_re):
+        """A BLE node the kernel left as HID_ID 0005:0:0 (hid-generic) whose HID_NAME matches is read-write for this user."""
+        for node, kv in self._hidraw_nodes():
+            if kv.get("HID_ID", "").split(":")[1:] == ["00000000", "00000000"] and re.search(name_re, kv.get("HID_NAME", "")):
+                if not os.access(node, os.R_OK | os.W_OK):
+                    return False
+        return True
+
+    def p_hidraw_any_writable(self, ids, name_re):
+        """One device, several nodes. When the mouse is on Bluetooth (a BLE node exists) only the BLE nodes count: a writable receiver node
+        whose mouse is off must not hide a blocked BLE node. With no BLE node, ANY receiver node read-write is ok; no node at all = nothing to do.
+        On failure self.why says which nodes block."""
+        want = [i.upper() for i in ids.split(",")]
+        usb, ble = [], []
+        for node, kv in self._hidraw_nodes():
+            hid = kv.get("HID_ID", "").upper().split(":")
+            if len(hid) != 3:
+                continue
+            if hid[0][-1:] == "5" and (hid[1:] == ["00000000", "00000000"] or hid[1][-4:] == "046D") and re.search(name_re, kv.get("HID_NAME", "")):
+                ble.append(node)
+            elif "%s:%s" % (hid[1][-4:], hid[2][-4:]) in want:
+                usb.append(node)
+        mine = ble or usb
+        if not mine or any(os.access(n, os.R_OK | os.W_OK) for n in mine):
+            return True
+        self.why = "no permission on " + ", ".join(self._owner(n) for n in mine) + ": the udev rule did not tag them"
+        return False
+
+    STAMP = re.compile(r"^# rigset-rule-version: (\S+)", re.M)
+
+    def p_rule_current(self, dest, source):
+        """The installed udev fragment carries the same '# rigset-rule-version:' stamp as the shipped one (no stamp in the source = nothing to check)."""
+        try:
+            want = self.STAMP.search(_read(os.path.join(self.manifests, source)))
+        except OSError:
+            return True
+        if not want:
+            return True
+        try:
+            have = self.STAMP.search(_read(self._rules_path(dest)))
+        except OSError:
+            have = None
+        if have and have.group(1) == want.group(1):
+            return True
+        self.why = "the installed rule is outdated (%s, now %s)" % (have.group(1) if have else "no stamp", want.group(1))
+        return False
+
+    @staticmethod
+    def _owner(node):
+        try:
+            st = os.stat(node)
+            return "%s (%s:%s %o)" % (node, pwd.getpwuid(st.st_uid).pw_name, st.st_gid, st.st_mode & 0o777)
+        except (OSError, KeyError):
+            return node
+
+    def p_input_readable(self, name):
+        for u in sorted(glob.glob(os.path.join(self.sysfs, "class/input/event*/device/name"))):
+            try:
+                if _read(u).strip() == name:
+                    node = os.path.join(self.devdir, "input", u.split("/")[-3])
+                    if not os.access(node, os.R_OK):
+                        return False
+            except OSError:
+                pass
+        return True
+
+    def p_writable(self, path):
+        return os.access(os.path.join(self.devdir, path.replace("/dev/", "", 1)), os.W_OK)
+
+    def p_file(self, path):
+        return os.path.exists(self._tilde(path))
+
+    def p_which(self, name):
+        return shutil.which(name) is not None
+
+    def p_pkg(self, name):
+        return self.run(["pacman", "-Qq", name])[0] == 0
+
+    def p_in_group(self, group):
+        return group in (self.groups if self.groups is not None else self._groups())
+
+    def _groups(self, user=None):
+        return self.run(["id", "-nG", user or self.user])[1].split()
+
+    PROBES = {"hidraw-writable": "p_hidraw_writable", "hidraw-ble-writable": "p_hidraw_ble_writable", "hidraw-any-writable": "p_hidraw_any_writable", "rule-current": "p_rule_current",
+              "input-readable": "p_input_readable", "writable": "p_writable", "which": "p_which", "file": "p_file", "pkg": "p_pkg",
+              "in-group": "p_in_group"}
+
+    def check_step(self, step):
+        c = step["check"]
+        if isinstance(c[0], list):          # several checks: all must pass (one step, one polkit prompt)
+            return all(self._check_one(a) for a in c)
+        return self._check_one(c)
+
+    def _check_one(self, argv):
+        if argv[0].startswith("@"):
+            fn = self.PROBES.get(argv[0][1:])
+            return bool(fn and getattr(self, fn)(*argv[1:]))
+        return self.run(argv)[0] == 0
+
+    # ------------------------------------------------------------------ log
+    def read_log(self):
+        out = []
+        try:
+            with open(self.log_path) as fh:
+                for l in fh:
+                    try:
+                        out.append(json.loads(l))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        return out
+
+    def append_log(self, entry):
+        os.makedirs(self.state, exist_ok=True)
+        with open(self.log_path, "a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def active(self):
+        """Apply entries not yet undone, oldest first."""
+        act = []
+        for e in self.read_log():
+            if e.get("undo"):
+                act = [a for a in act if not (a["device"] == e["device"] and a["step"] == e["step"])]
+            else:
+                act.append(e)
+        return act
+
+    # ------------------------------------------------------------------ check
+    def does(self, m, s):
+        """What the click will do for this requirement, one short phrase in en and es."""
+        a = s["apply"]
+        if a.get("does"):
+            return a["does"]
+        k = a["kind"]
+        if k == "pkg":
+            n = ", ".join(a["pkgs"])
+            return {"en": "install %s" % n, "es": "instalar %s" % n}
+        if k == "file":
+            return {"en": "give Rigset access to the %s" % m.get("name", m["device"]), "es": "dar a Rigset acceso a: %s" % m.get("name", m["device"])}
+        if k == "user":
+            n = os.path.basename(a["download"]["dest"])
+            return {"en": "download %s (no password)" % n, "es": "descargar %s (sin contraseña)" % n}
+        if k == "group":
+            return {"en": "add you to the %s group (needs a new login)" % a["group"], "es": "añadirte al grupo %s (pide volver a entrar)" % a["group"]}
+        return {"en": "nothing: run %s yourself" % a.get("command", ""), "es": "nada: ejecuta %s tú" % a.get("command", "")}
+
+    def check(self, devices=None):
+        ms, act = self.load(), self.active()
+        res = []
+        for did, m in ms.items():
+            if devices and did not in devices:
+                continue
+            steps = []
+            for s in self.reqs(m):
+                ok = self.check_step(s)
+                d = {"id": s["id"], "what": s["what"], "level": s["level"], "ok": ok, "kind": s["apply"]["kind"], "does": self.does(m, s)}
+                if s["level"] == "optional":
+                    d["degrades"] = s["degrades"]
+                if s.get("shared_key"):
+                    d["shared_key"] = s["shared_key"]
+                if s["apply"]["kind"] == "group":
+                    d["relogin"] = True
+                if s["apply"]["kind"] == "manual":
+                    d["command"] = s["apply"]["command"]
+                d["logged"] = any(a["device"] == did and a["step"] == s["id"] for a in act)
+                steps.append(d)
+            res.append({"device": did, "name": m.get("name", did), "ok": all(x["ok"] for x in steps if x["level"] == "required"),
+                        "steps": steps})
+        return {"ok": True, "devices": res}
+
+    # ------------------------------------------------------------------ apply (user side): ONE prompt for the whole device
+    def apply(self, device):
+        m = self.load().get(device)
+        if not m:
+            return common.fail("no requirements for device %s" % device, code="no_device")
+        missing = [s for s in self.reqs(m) if not self.check_step(s)]
+        auto = [s for s in missing if s["apply"]["kind"] != "manual"]
+        results, skipped = [], []
+        for s in missing:
+            if s["apply"]["kind"] == "manual":
+                if s["level"] == "required":
+                    results.append({"id": s["id"], "ok": False, "code": "manual", "command": s["apply"]["command"]})
+                else:
+                    skipped.append({"id": s["id"], "command": s["apply"]["command"], "degrades": s["degrades"]})
+        by_id = {s["id"]: s for s in auto}
+        failed = False
+        root = [s for s in auto if s["apply"]["kind"] in ROOT_KINDS]
+        if root:
+            os.makedirs(self.backup_dir, exist_ok=True)
+            rc, text = self.elevate(["pkexec", PYTHON, "-I", os.path.realpath(__file__), "_root", "apply-all", device, self.backup_dir,
+                                     ",".join(s["id"] for s in root)], 600)
+            ans = self._last_json(text)
+            if rc in (126, 127):
+                results += [{"id": s["id"], "ok": False, "code": "polkit_dismissed", "error": "not authorised"} for s in root]
+                failed = True
+            elif rc != 0 or not ans:
+                results += [{"id": s["id"], "ok": False, "code": "failed", "error": text.strip()[-200:]} for s in root]
+                failed = True
+            else:
+                done = set()
+                for e in ans.get("entries", []):
+                    self._log_apply(device, by_id[e["id"]], e["entry"])
+                    done.add(e["id"])
+                    results.append({"id": e["id"], "ok": True, **({"relogin": True} if e["entry"].get("group_added") else {})})
+                if not ans.get("ok"):
+                    failed = True
+                    results += [{"id": s["id"], "ok": False, "code": "failed", "error": ans.get("error", "")} for s in root if s["id"] not in done]
+        for s in [x for x in auto if x["apply"]["kind"] == "user"]:
+            if failed:
+                break
+            ans = self.user_apply(s)
+            if ans.get("ok"):
+                self._log_apply(device, s, ans["entry"])
+                results.append({"id": s["id"], "ok": True})
+            else:
+                failed = True
+                results.append({"id": s["id"], "ok": False, "code": "download_failed" if ans.get("download") else "failed", "error": ans.get("error", "")})
+        for r in results:      # the answer is the re-check: udev needs a moment to hand out the ACL
+            s = by_id.get(r["id"])
+            if r["ok"] and s and not r.get("relogin") and not self._settled(s):
+                r.update(ok=False, code="still_failing", error=self.why or "check still fails after apply")
+        return {"ok": all(r["ok"] for r in results), "steps": results, "skipped": skipped}
+
+    def _settled(self, s):
+        self.why = ""
+        for i in range(8 if s["apply"]["kind"] == "file" else 1):
+            if self.check_step(s):
+                return True
+            self.sleep(0.5)
+        return False
+
+    def _log_apply(self, device, s, entry):
+        entry = dict(entry, device=device, step=s["id"], ts=int(time.time()))
+        if s.get("shared_key"):
+            entry["shared_key"] = s["shared_key"]
+        self.append_log(entry)
+
+    @staticmethod
+    def _last_json(text):
+        try:
+            return json.loads(text.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None
+
+    # ------------------------------------------------------------------ user-level requirement: download, no password
+    def user_apply(self, s):
+        d = s["apply"]["download"]
+        dest = self._tilde(d["dest"])
+        try:
+            raw = self.fetch(d["url"])
+        except Exception as e:           # network, DNS, HTTP: one plain failure
+            return {"ok": False, "download": True, "error": "download failed: %s" % str(e)[:120]}
+        if hashlib.sha256(raw).hexdigest() != d["sha256"]:
+            return {"ok": False, "download": True, "error": "download does not match its checksum"}
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                data = z.read(d["member"])
+        except (zipfile.BadZipFile, KeyError) as e:
+            return {"ok": False, "download": True, "error": "download has no %s" % d["member"]}
+        e = {"user": self.user, "files_written": [], "files_replaced": [], "user_files_written": [], "group_added": [], "pkgs_installed": []}
+        try:
+            old = None
+            if os.path.exists(dest):
+                with open(dest, "rb") as fh:
+                    old = fh.read()
+            if old != data:
+                if old is not None:
+                    os.makedirs(self.backup_dir, exist_ok=True)
+                    bk = os.path.join(self.backup_dir, "%s.%d.bak" % (os.path.basename(dest), int(time.time())))
+                    shutil.copy2(dest, bk)
+                    e["files_replaced"].append({"path": dest, "backup": bk})
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                tmp = dest + ".part"
+                with open(tmp, "wb") as fh:
+                    fh.write(data)
+                os.chmod(tmp, 0o755)
+                os.replace(tmp, dest)
+                e["user_files_written"].append(dest)
+        except OSError as x:
+            return {"ok": False, "error": str(x)[:120]}
+        return {"ok": True, "entry": e}
+
+    def user_undo(self, e):
+        try:
+            rep = {r["path"]: r for r in e.get("files_replaced", []) if r["path"].startswith(self.home + "/")}
+            for p in e.get("user_files_written", []):
+                if not p.startswith(self.home + "/"):
+                    raise ValueError("path not allowed: %s" % p)
+                if p in rep:
+                    self._inside(rep[p]["backup"], self.backup_dir)
+                    shutil.copy2(rep[p]["backup"], p)
+                elif os.path.exists(p):
+                    os.remove(p)
+        except (OSError, ValueError) as x:
+            return {"ok": False, "error": str(x)[:120]}
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ undo (user side): one prompt for all root entries
+    def undo(self, device, step_id=None, detected=None):
+        ms = self.load()
+        m = ms.get(device)
+        if not m:
+            return common.fail("no requirements for device %s" % device, code="no_device")
+        act = self.active()
+        results, todo = [], []        # todo: (step result id, entry)
+        for s in reversed([x for x in self.reqs(m) if step_id is None or x["id"] == step_id]):
+            key = s.get("shared_key")
+            ents = [a for a in act if (a["device"] == device and a["step"] == s["id"]) or (key and a.get("shared_key") == key)]
+            if not ents:
+                results.append({"id": s["id"], "ok": True, "noop": True})
+                continue
+            if key:
+                users = [d for d in (detected or []) if d != device and any(x.get("shared_key") == key for x in ms.get(d, {}).get("requirements", []))]
+                if users:
+                    results.append({"id": s["id"], "ok": False, "code": "shared_in_use", "used_by": users})
+                    continue
+            todo += [(s["id"], e) for e in reversed(ents)]
+        rootents = [(i, e) for i, e in todo if not e.get("user_files_written")]
+        rc, text = 0, ""
+        if rootents:
+            rc, text = self.elevate(["pkexec", PYTHON, "-I", os.path.realpath(__file__), "_root", "undo-all", self.backup_dir,
+                                     json.dumps([e for _, e in rootents], separators=(",", ":"))], 600)
+        ans = self._last_json(text) if rootents else {"ok": True}
+        for sid, e in todo:
+            if e.get("user_files_written"):
+                r = self.user_undo(e)
+                good = r["ok"]
+                err = r.get("error", "")
+            else:
+                good = rc == 0 and bool(ans and ans.get("ok"))
+                err = (ans or {}).get("error") or text.strip()[-200:]
+            if good:
+                self.append_log({"ts": int(time.time()), "device": e["device"], "step": e["step"], "undo": True})
+                results.append({"id": sid, "ok": True})
+            else:
+                results.append({"id": sid, "ok": False, "code": "polkit_dismissed" if rc in (126, 127) else "failed", "error": err})
+        return {"ok": all(r["ok"] for r in results), "steps": results}
+
+    # ------------------------------------------------------------------ root side (runs under pkexec, once per click)
+    def _rules_path(self, p):
+        d, n = os.path.split(p)
+        if d != RULES_DIR or not RULE_NAME.match(n):
+            raise ValueError("path not allowed: %s" % p)
+        return self.root + p
+
+    def _udev(self, subs):
+        for argv in (["udevadm", "control", "--reload-rules"],) + tuple(["udevadm", "trigger", "--subsystem-match=" + x, "--action=change"] for x in sorted(subs) if x in SUBSYSTEMS) + (["udevadm", "settle", "--timeout=5"],):
+            self.run(list(argv))
+
+    def root_apply_all(self, device, ids, backup_dir, user=None):
+        """Every id in ONE root session. udev is reloaded once at the end. A failure stops the run; what was done is returned (and logged)."""
+        user = user or self.user
+        reqs = {x["id"]: x for x in self.reqs(self.load().get(device, {"requirements": []}))}
+        entries, trig = [], set()
+        for sid in ids:
+            s = reqs.get(sid)
+            if not s or s["apply"]["kind"] not in ROOT_KINDS:
+                return {"ok": False, "error": "unknown step %s" % sid, "entries": entries}
+            r = self._apply_root_one(s, backup_dir, user, trig)
+            if not r["ok"]:
+                if trig:
+                    self._udev(trig)
+                return dict(r, entries=entries)
+            entries.append({"id": sid, "entry": r["entry"]})
+        if trig:
+            self._udev(trig)
+        return {"ok": True, "entries": entries}
+
+    def root_apply(self, device, step_id, backup_dir, user=None):
+        r = self.root_apply_all(device, [step_id], backup_dir, user)
+        return {"ok": True, "entry": r["entries"][0]["entry"]} if r["ok"] else r
+
+    def _apply_root_one(self, s, backup_dir, user, trig):
+        a, e = s["apply"], {"user": user, "files_written": [], "files_replaced": [], "group_added": [], "pkgs_installed": []}
+        ts = int(time.time())
+        try:
+            if a["kind"] == "file":
+                for f in a["files"]:
+                    dest = self._rules_path(f["dest"])
+                    new = _read(os.path.join(self.manifests, f["source"]))
+                    old = _read(dest) if os.path.exists(dest) else None
+                    if old == new:
+                        continue
+                    if old is not None:
+                        bk = os.path.join(backup_dir, "%s.%d.bak" % (os.path.basename(dest), ts))
+                        shutil.copy2(dest, bk)
+                        e["files_replaced"].append({"path": f["dest"], "backup": bk})
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with open(dest, "w") as fh:
+                        fh.write(new)
+                    os.chmod(dest, 0o644)
+                    e["files_written"].append(f["dest"])
+                for f in a["files"]:      # the plugin id changed: the old serallap- fragment of the same device goes once the new one is in place
+                    og = re.sub(r"^(6[01]-)sirallap-", r"\1serallap-", os.path.basename(f["dest"]))
+                    op = self._rules_path(RULES_DIR + "/" + og)
+                    if og != os.path.basename(f["dest"]) and os.path.exists(op) and os.path.exists(self._rules_path(f["dest"])):
+                        bk = os.path.join(backup_dir, "%s.%d.bak" % (og, ts))
+                        shutil.move(op, bk)
+                        e["files_replaced"].append({"path": RULES_DIR + "/" + og, "backup": bk, "removed": True})
+                lg = a.get("legacy")
+                if lg:
+                    p = self._rules_path(lg["path"])
+                    if os.path.exists(p) and all(os.path.exists(self._rules_path(x)) for x in lg["after_all"]):
+                        bk = os.path.join(backup_dir, "%s.%d.bak" % (os.path.basename(p), ts))
+                        shutil.move(p, bk)
+                        e["files_replaced"].append({"path": lg["path"], "backup": bk, "removed": True})
+                if e["files_written"] or e["files_replaced"]:
+                    trig.update(a.get("trigger", ["hidraw"]))
+            elif a["kind"] == "pkg":
+                need = [p for p in a["pkgs"] if PKG_NAME.match(p) and self.run(["pacman", "-Qq", p])[0] != 0]
+                if need:
+                    rc, text = self.run(["pacman", "-S", "--needed", "--noconfirm"] + need, 600)
+                    if rc != 0:
+                        return {"ok": False, "error": "could not install %s: %s" % (" ".join(need), text.strip()[-120:])}
+                    e["pkgs_installed"] = need
+            elif a["kind"] == "group":
+                g = a["group"]
+                if not GROUP_NAME.match(g):
+                    return {"ok": False, "error": "bad group"}
+                if g not in self._groups(user):
+                    rc, text = self.run(["usermod", "-aG", g, user])
+                    if rc != 0:
+                        return {"ok": False, "error": text.strip()[-200:]}
+                    e["group_added"].append(g)
+        except (OSError, ValueError, KeyError) as x:
+            return {"ok": False, "error": str(x)[:200]}
+        return {"ok": True, "entry": e}
+
+    def root_undo_all(self, entries, backup_dir):
+        done_any = False
+        try:
+            for entry in entries:
+                user = entry.get("user") or self.user
+                rep = {r["path"]: r for r in entry.get("files_replaced", [])}
+                for p in entry.get("files_written", []):
+                    dest = self._rules_path(p)
+                    r = rep.get(p)
+                    if r and not r.get("removed"):
+                        self._inside(r["backup"], backup_dir)
+                        shutil.copy2(r["backup"], dest)
+                    elif os.path.exists(dest):
+                        os.remove(dest)
+                for p, r in rep.items():
+                    if r.get("removed"):
+                        self._inside(r["backup"], backup_dir)
+                        shutil.copy2(r["backup"], self._rules_path(p))
+                done_any = done_any or bool(entry.get("files_written") or entry.get("files_replaced"))
+                for g in entry.get("group_added", []):
+                    if GROUP_NAME.match(g):
+                        self.run(["gpasswd", "-d", user, g])
+                pk = [p for p in entry.get("pkgs_installed", []) if PKG_NAME.match(p)]
+                if pk:
+                    self.run(["pacman", "-Rns", "--noconfirm"] + pk, 600)
+            if done_any:
+                self._udev(SUBSYSTEMS)
+        except (OSError, ValueError, KeyError) as x:
+            return {"ok": False, "error": str(x)[:200]}
+        return {"ok": True}
+
+    def root_undo(self, entry, backup_dir):
+        return self.root_undo_all([entry], backup_dir)
+
+    @staticmethod
+    def _inside(path, d):
+        if os.path.dirname(os.path.realpath(path)) != os.path.realpath(d):
+            raise ValueError("backup outside the backup dir")
+
+
+def main(argv=None):
+    a = list(sys.argv[1:] if argv is None else argv)
+    cmd = a.pop(0) if a else "check"
+    s = Setup()
+    if cmd == "check":
+        common.out(s.check(a or None))
+    elif cmd == "apply" and a:
+        common.out(s.apply(a[0]))
+    elif cmd == "undo" and a:
+        det = None
+        if "--detected" in a:
+            i = a.index("--detected")
+            det = [x for x in a[i + 1].split(",") if x]
+            a = a[:i] + a[i + 2:]
+        common.out(s.undo(a[0], a[1] if len(a) > 1 else None, det))
+    elif cmd == "log":
+        common.out({"ok": True, "entries": s.active()})
+    elif cmd == "_root" and os.geteuid() == 0:
+        uid = os.environ.get("PKEXEC_UID")
+        user = pwd.getpwuid(int(uid)).pw_name if uid and uid.isdigit() else None
+        if len(a) >= 4 and a[0] == "apply-all":
+            common.out(s.root_apply_all(a[1], [x for x in a[3].split(",") if x], a[2], user))
+        elif len(a) >= 3 and a[0] == "undo-all":
+            common.out(s.root_undo_all(json.loads(a[2]), a[1]))
+        else:
+            common.out(common.fail("usage", code="bad_args"))
+    else:
+        common.out(common.fail("usage: check [DEVICE...] | apply DEVICE | undo DEVICE [STEP] [--detected a,b] | log", code="bad_args"))
+
+
+if __name__ == "__main__":
+    main()

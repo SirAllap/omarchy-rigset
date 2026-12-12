@@ -1,0 +1,32 @@
+{
+ "_todo": "TODO(requirements): copy to helpers/<id>.requirements.json. Keep only what this device really needs on the host; [] means nothing. Prefer a uaccess udev rule over a group (a group needs a new login). level: required = the device does not work without it; optional = a feature gets worse, say which in `degrades`. A udev fragment goes in helpers/udev/. Format: docs/requirements.md",
+ "device": "todo-device",
+ "name": "TODO device name",
+ "requirements": [
+  {
+   "id": "udev-todo-device",
+   "what": {
+    "en": "TODO permission to talk to the keyboard",
+    "es": "TODO permiso para hablar con el teclado"
+   },
+   "check": [
+    "@hidraw-writable",
+    "TODO:VID:PID"
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/61-sirallap-rigset-todo-device.rules",
+      "source": "udev/61-sirallap-rigset-todo-device.rules"
+     }
+    ],
+    "trigger": [
+     "hidraw"
+    ]
+   },
+   "undo": "log",
+   "level": "required"
+  }
+ ]
+}

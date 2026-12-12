@@ -1,0 +1,2 @@
+# Rigset: let the logged-in user talk HID++ to the Logitech gaming mouse (PRO X family), wired or behind its receiver.
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0003:046D:C094.*|0003:046D:C09B.*|0003:046D:C088.*|0003:046D:C085.*|0003:046D:C08C.*|0003:046D:C099.*|0003:046D:C098.*|0003:046D:C095.*|0003:046D:C087.*|0003:046D:C090.*|0003:046D:C086.*|0003:046D:C091.*", TAG+="uaccess"

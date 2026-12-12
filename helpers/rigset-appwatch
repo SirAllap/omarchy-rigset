@@ -1,0 +1,1131 @@
+#!/usr/bin/env -S python3 -I
+"""rigset-appwatch: per-app settings for the MX Master 3 and MX Keys Mini (Logi Options+ style).
+
+Listens to Hyprland (socket2, event "activewindow>>class,title") and applies the rules in
+~/.local/state/io.github.sirallap.rigset/apps.json through the verified logi-ctl setters. Nothing else is sent:
+no host change, no DFU, no button remap.
+
+apps.json:
+  {"mx-master": [{"name": "Kitty", "match": "^kitty$", "by": "class", "enabled": true,
+                  "dpi": 1600, "smartshift": {"mode": "free", "threshold": 20},
+                  "hires": true, "scroll_invert": false, "thumb_invert": false}],
+   "mx-keys":   [{"match": "^steam$", "backlight": {"mode": "manual", "level": 3}, "fn_invert": true}],
+   "default":   {"mx-master": {"dpi": 1000}, "mx-keys": {}}}
+
+  match   regex (case-insensitive, re.search) on the window class; "by": "title" matches the title.
+  rules   first enabled match wins. A key the matching rule leaves out follows the default (or the
+          remembered original) like when no rule matches.
+  default what a key goes back to when no rule matches. Without a default the value the device
+          had before the first rule applied is restored (read from the device, kept in memory).
+  The default block may also be flat ({"dpi": 1000}); it then applies to every device that knows the key.
+
+Flow: 300 ms debounce (Logitech devices; the BCORNE game layout switches at once), only what differs from the last applied state is sent, a device with no
+hidraw node (asleep) is skipped and retried when it comes back, every set is read back by logi-ctl.
+Log: ~/.local/state/io.github.sirallap.rigset/appwatch.log, status: appwatch-status.json.
+
+  rigset-appwatch [--dry-run] [--socket PATH] [--rules PATH] [--debounce MS] [--exit-on-eof]
+                [--fake-state FILE] [--asleep master,keys] [--no-initial] [--logi PATH]
+                [--bcorne-ctl PATH] [--clients FILE] [--games FILE] [--hidraw DIR]
+--dry-run prints the planned logi-ctl and BCORNE calls (PLAN lines) and sends nothing; no log/status files.
+
+BCORNE gaming mode (apps.json "bcorne": {"rules": [{"name", "match", "by", "enabled", "keys": {"row.col": code}}], "after": "previous"|"stay", "all_games": bool}):
+with all_games, a detected Steam/Proton/Wine game gets the Gaming layout too, without a rule (a rule that matches it but is off blocks that).
+a window that matches an enabled rule gets the Gaming layout (plus the rule's own keys) on layer 0 through dh747-bcorne-ctl profile-apply <keys json>; any other focus restores through profile-restore ("after": "stay" keeps the
+game layout until a rule changes, a rule is switched off or the watcher stops). A rule that is off is skipped. Switches at once on the focus event, like the PRO X game profile (no debounce). While a backup exists and no game has focus the watcher retries
+the restore every 5 s and when the board re-appears. State for the page: bcorne-game.json.
+--clients FILE / --games FILE / --hidraw DIR: stand-ins for `hyprctl clients`, the game detection and /sys/class/hidraw (tests).
+--fake-state: JSON {"master": <logi-ctl read output>, "keys": ...} used instead of reading devices (tests).
+"""
+import copy
+import fcntl
+import glob
+import json
+import os
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402  (shared plumbing, next to this file)
+
+STATE_DIR = common.STATE_DIR
+HERE = os.path.dirname(os.path.realpath(__file__))
+LOGI = os.path.join(HERE, "logi-ctl")
+
+_LOGI = common.devices()["logitech"]
+DEVICES = {
+    # same match as logi-ctl: BLE ids, BLE with zero HID_ID + HID_NAME, or a receiver (bus 3, receiver pid)
+    "mx-master": {"kind": "master", "bus": 0x0005, "vid": 0x046D, "pid": 0xB023,
+                  "name_re": _LOGI["master"]["name_re"], "rpid": common.hexid(_LOGI["master"]["receiver_pid"])},
+    "mx-keys": {"kind": "keys", "bus": 0x0005, "vid": 0x046D, "pid": 0xB36A, "name_re": _LOGI["keys"]["name_re"]},
+}
+KEYS = {
+    "mx-master": ("dpi", "smartshift_mode", "smartshift_threshold", "hires", "scroll_invert", "thumb_invert"),
+    "mx-keys": ("backlight_mode", "backlight_level", "fn_invert"),
+}
+GROUPS = {"smartshift": {"mode": "smartshift_mode", "threshold": "smartshift_threshold"},
+          "backlight": {"mode": "backlight_mode", "level": "backlight_level"}}
+
+
+BCORNE_SPEC = {"bus": 0x0003, "vid": 0x6401, "pid": 0x45D4}
+BCORNE_BACKUP = os.path.join(STATE_DIR, "bcorne-layer0.json")
+BCORNE_STATE = os.path.join(STATE_DIR, "bcorne-game.json")
+try:
+    CODE_STAMP = os.stat(os.path.realpath(__file__)).st_mtime_ns      # which code this watcher runs: restart-appwatch compares it
+except OSError:
+    CODE_STAMP = 0
+
+
+def die(msg):
+    sys.stderr.write("rigset-appwatch: %s\n" % msg)
+    sys.exit(2)
+
+
+# ---------------------------------------------------------------- rules
+def to_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.lower() in ("on", "true", "1", "yes"):
+        return True
+    if isinstance(v, str) and v.lower() in ("off", "false", "0", "no"):
+        return False
+    return None
+
+
+def to_int(v, lo, hi):
+    if isinstance(v, bool):
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if lo <= n <= hi else None
+
+
+def coerce(key, v):
+    if key == "dpi":
+        return to_int(v, 100, 25600)
+    if key == "smartshift_threshold":
+        return to_int(v, 1, 50)
+    if key == "backlight_level":
+        return to_int(v, 0, 15)
+    if key == "smartshift_mode":
+        s = str(v).lower()
+        return "free" if s in ("free", "free-spin", "freespin") else ("ratchet" if s == "ratchet" else None)
+    if key == "backlight_mode":
+        s = str(v).lower()
+        return s if s in ("auto", "manual") else None
+    return to_bool(v)
+
+
+def flatten(devkey, r):
+    """A rule (nested smartshift/backlight groups allowed) to {canonical key: value}."""
+    out = {}
+    if not isinstance(r, dict):
+        return out
+    src = dict(r)
+    for grp, sub in GROUPS.items():
+        g = src.pop(grp, None)
+        if isinstance(g, dict):
+            for a, b in sub.items():
+                if a in g:
+                    src[b] = g[a]
+    for k in KEYS[devkey]:
+        if k in src:
+            v = coerce(k, src[k])
+            if v is not None:
+                out[k] = v
+    if devkey == "mx-keys" and "backlight_level" in out and "backlight_mode" not in out:
+        out["backlight_mode"] = "manual"          # a level only means something in manual mode
+    if out.get("backlight_mode") == "auto":
+        out.pop("backlight_level", None)
+    return out
+
+
+def default_for(doc, devkey):
+    d = doc.get("default")
+    if not isinstance(d, dict):
+        return {}
+    if any(k in DEVICES for k in d):
+        return flatten(devkey, d.get(devkey, {}))
+    return flatten(devkey, d)
+
+
+def canon(devkey, info):
+    """logi-ctl read output to {canonical key: value} plus device limits."""
+    out, meta = {}, {}
+    if devkey == "mx-master":
+        if "dpi" in info:
+            out["dpi"] = info["dpi"]["cur"]
+            meta["dpi"] = (info["dpi"]["min"], info["dpi"]["max"], info["dpi"]["step"])
+        if "smartshift" in info:
+            out["smartshift_mode"] = info["smartshift"]["mode"]
+            out["smartshift_threshold"] = info["smartshift"]["threshold"]
+        if "wheel" in info:
+            out["hires"] = info["wheel"]["hires"]
+            out["scroll_invert"] = info["wheel"]["invert"]
+        if "thumb" in info:
+            out["thumb_invert"] = info["thumb"]["invert"]
+    else:
+        if "backlight" in info:
+            out["backlight_mode"] = info["backlight"]["mode"]
+            out["backlight_level"] = info["backlight"]["level"]
+            meta["levels"] = info["backlight"]["levels"]
+        if "fn" in info:
+            out["fn_invert"] = info["fn"]["on"]
+    return out, meta
+
+
+def onoff(b):
+    return "on" if b else "off"
+
+
+def plan(devkey, target, known, meta, note):
+    """[(logi-ctl set args, {key: value it leaves behind})] for what differs. Only the setters logi-ctl verifies."""
+    acts = []
+    if devkey == "mx-master":
+        if "dpi" in target and target["dpi"] != known.get("dpi"):
+            lo, hi, step = meta.get("dpi", (200, 4000, 50))
+            v = target["dpi"]
+            if v < lo or v > hi or (v - lo) % step:
+                note("skip dpi %s: the sensor takes %d-%d in steps of %d" % (v, lo, hi, step))
+            else:
+                acts.append((["dpi", str(v)], {"dpi": v}))
+        if "smartshift_mode" in target or "smartshift_threshold" in target:
+            m = target.get("smartshift_mode", known.get("smartshift_mode"))
+            t = target.get("smartshift_threshold", known.get("smartshift_threshold"))
+            if t not in range(1, 51):
+                t = 10
+            if m in ("ratchet", "free") and (m, t) != (known.get("smartshift_mode"), known.get("smartshift_threshold")):
+                acts.append((["smartshift", m, str(t)], {"smartshift_mode": m, "smartshift_threshold": t}))
+        for key, word in (("hires", "hires"), ("scroll_invert", "wheel-invert"), ("thumb_invert", "thumb-invert")):
+            if key in target and target[key] != known.get(key):
+                acts.append(([word, onoff(target[key])], {key: target[key]}))
+    else:
+        mode = known.get("backlight_mode")
+        if "backlight_mode" in target and target["backlight_mode"] != mode:
+            mode = target["backlight_mode"]
+            acts.append((["backlight-mode", mode], {"backlight_mode": mode}))
+        if "backlight_level" in target and mode == "manual":
+            v = target["backlight_level"]
+            if v >= meta.get("levels", 8):
+                note("skip backlight level %d: the keyboard has %d levels" % (v, meta.get("levels", 8)))
+            elif v != known.get("backlight_level") or any(a[0][0] == "backlight-mode" for a in acts):
+                acts.append((["backlight-level", str(v)], {"backlight_level": v}))
+        if "fn_invert" in target and target["fn_invert"] != known.get("fn_invert"):
+            acts.append((["fn-invert", onoff(target["fn_invert"])], {"fn_invert": target["fn_invert"]}))
+    return acts
+
+
+# ---------------------------------------------------------------- device presence
+def hidraw_present(spec, base="/sys/class/hidraw", ids=common.bluez_ids):
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return False
+    for n in names:
+        try:
+            with open(os.path.join(base, n, "device", "uevent")) as f:
+                kv = dict(l.strip().split("=", 1) for l in f if "=" in l)
+            b, v, p = [int(x, 16) for x in kv.get("HID_ID", "").split(":")]
+        except (OSError, ValueError):
+            continue
+        v, p = v & 0xFFFF, p & 0xFFFF
+        if b == spec["bus"] and (v, p) == (spec["vid"], spec["pid"]):
+            return True
+        if b == spec["bus"] and (v, p) == (0, 0) and common.ble_zero_match(spec, kv, ids):
+            return True
+        if b == 3 and spec.get("rpid") is not None and (v, p) == (spec["vid"], spec["rpid"]):
+            return True
+    return False
+
+
+def hypr_socket():
+    rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        return os.path.join(rt, "hypr", sig, ".socket2.sock")
+    found = sorted(glob.glob(os.path.join(rt, "hypr", "*", ".socket2.sock")), key=lambda p: os.path.getmtime(p))
+    return found[-1] if found else None
+
+
+class Dev:
+    def __init__(self, key):
+        self.key = key
+        self.spec = DEVICES[key]
+        self.present = None        # unknown until the first tick; False only when no node AND no answer
+        self.sysfs = None          # last hidraw scan
+        self.known = None          # canonical state as last read or applied
+        self.meta = {}
+        self.baseline = None       # state before the first rule touched it
+        self.in_rule = False
+        self.rule_name = None
+        self.pending = False
+        self.fails = 0
+        self.retry_at = 0.0
+        self.last = None           # {"t", "text", "ok"}
+
+
+EVIOCGKEY = (2 << 30) | (96 << 16) | (ord("E") << 8) | 0x18        # "which keys are down right now", 768 key bits
+
+
+def board_inputs(sys_dir="/sys/class/input"):
+    """The /dev/input/event* nodes of the BCORNE itself (keyboard, mouse keys, consumer keys)."""
+    out = []
+    for d in glob.glob(os.path.join(sys_dir, "event*")):
+        try:
+            with open(os.path.join(d, "device", "id", "vendor")) as f:
+                v = int(f.read(), 16)
+            with open(os.path.join(d, "device", "id", "product")) as f:
+                p = int(f.read(), 16)
+        except (OSError, ValueError):
+            continue
+        if (v, p) == (BCORNE_SPEC["vid"], BCORNE_SPEC["pid"]):
+            out.append("/dev/input/" + os.path.basename(d))
+    return out
+
+
+def family(cls):
+    """One game's windows: game.exe, game_eac_eos.exe, game_be.exe."""
+    return re.sub(r"(_eac\w*|_be)?\.exe$", "", (cls or "").lower())
+
+
+class Bcorne:
+    """Per-app gaming profile for the BCORNE keyboard. Owns its own matcher and state; shares the socket loop with Watch."""
+    RETRY_S = 5.0
+
+    def __init__(self, w):
+        self.w = w
+        a = w.a
+        self.ctl = a.get("bcorne_ctl") or os.path.join(HERE, "dh747-bcorne-ctl")
+        self.rev = 0
+        self.applied = False
+        self.app = None
+        self.since = None
+        self.last_error = None
+        self.deadline = None
+        self.addr = None
+        self.retry_at = 0.0
+        self.need_restore = False      # a failed apply whose rollback failed: retried like a missed restore
+        self.board = None              # last hidraw presence
+        self.light_at = None           # when to retry a rainbow write that failed
+        self.busy = None               # "on" | "off" while a profile call runs: the one notification waits for it
+        self.opts = "{}"               # the applied game's own keys (JSON text)
+        self.games = None
+        if a.get("games"):
+            with open(a.get("games")) as f:
+                self.games = json.load(f)
+        self.ctlmod = None
+        self.session = None            # the game the board is switched for: {"addr", "cls", "by"}
+        self.by = "class"              # how the last want() matched
+        self.waiting = None            # (focus, force): a switch held back until every key of the board is up
+        self.kfds = []
+        self.helper = None             # the persistent `dh747-bcorne-ctl serve` process
+        self.helper_stamp = None
+        self.helper_buf = b""
+
+    # ---- config
+    def cfg(self):
+        c = self.w.doc.get("bcorne")
+        c = c if isinstance(c, dict) else {}
+        rules = [r for r in c.get("rules", []) if isinstance(r, dict)] if isinstance(c.get("rules"), list) else []
+        # "enabled": false is the master switch of the old dialog, off for good until games-set writes the config again
+        return {"after": "stay" if c.get("after") == "stay" else "previous", "rules": rules,
+                "all_games": c.get("all_games") is True and c.get("enabled") is not False}
+
+    def rx(self, pat):
+        w = self.w
+        rx = w.rx.get(pat)
+        if rx is None and pat not in w.bad_rx:
+            try:
+                rx = w.rx[pat] = re.compile(pat, re.I)
+            except re.error as e:
+                w.bad_rx.add(pat)
+                w.log("rules: bad regex %r: %s" % (pat, e))
+        return rx
+
+    def pid_of(self):
+        if self.w.a.get("clients"):
+            try:
+                with open(self.w.a.get("clients")) as f:
+                    cl = json.load(f)
+            except (OSError, ValueError):
+                return 0
+        else:
+            try:
+                cl = json.loads(subprocess.run(["hyprctl", "-j", "clients"], capture_output=True, text=True, timeout=5).stdout)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return 0
+        for c in cl if isinstance(cl, list) else []:
+            if self.addr and str(c.get("address", "")).lower().lstrip("0x") == self.addr.lower().lstrip("0x"):
+                return int(c.get("pid") or 0)
+        return 0
+
+    def is_game(self, cls, pid):
+        """Steam native (class steam_app_N) or a Steam/Proton/Wine process tree: the exe paths rigset-ctl game_exes() returns."""
+        if self.games is not None:
+            return bool(self.games.get(str(pid)) or self.games.get(cls))
+        if re.match(r"^steam_app_\d+$", cls or "", re.I):
+            return True
+        if pid <= 1:
+            return False
+        try:
+            if self.ctlmod is None:
+                from importlib.machinery import SourceFileLoader
+                self.ctlmod = SourceFileLoader("rigset_ctl_games", os.path.join(HERE, "rigset-ctl")).load_module()
+            if re.match(r"^steam$", cls or "", re.I):
+                return False            # the Steam client is the ancestor of every Proton game: never the game itself
+            own = [x.decode("utf-8", "replace") for x in self.ctlmod.proc_read(pid, "cmdline").split(b"\0")[:64]]
+            if not any(x.lower().endswith(".exe") for x in own):
+                return False            # a launcher or terminal whose child is the game: the focused process must run the .exe itself
+            exes, _ = self.ctlmod.game_exes(cls or "", pid)
+        except Exception as e:          # a detection failure is "not a game", never a crash of the watcher
+            self.w.log("bcorne: game detection failed: %s" % e)
+            return False
+        return bool(exes)
+
+    def want(self):
+        """(name, keys json) of the rule that should give the game layout now, or None."""
+        c = self.cfg()
+        if self.w.window is None:
+            return None
+        cls, title = self.w.window
+        if not cls and not title:
+            return None                   # no window has focus (empty workspace): never a game
+        blocked = False
+        for r in c["rules"]:
+            pat = r.get("match")
+            if not isinstance(pat, str) or not pat:
+                continue
+            rx = self.rx(pat)
+            if rx is not None and rx.search((title if r.get("by") == "title" else cls) or ""):
+                if r.get("enabled") is False:
+                    blocked = True        # a rule that is off is skipped, and it keeps the catch-all away from that app
+                    continue
+                k = r.get("keys")
+                self.by = "title" if r.get("by") == "title" else "class"
+                return str(r.get("name") or pat), json.dumps(k if isinstance(k, dict) else {}, sort_keys=True)
+        if not blocked and c["all_games"] and self.is_game(cls, self.pid_of()):
+            self.by = "class"
+            return cls, "{}"
+        return None
+
+    # ---- state for the page
+    def backup_exists(self):
+        return self.applied if self.w.dry else os.path.exists(BCORNE_BACKUP)
+
+    def write_state(self, alive=True):
+        if self.w.dry:
+            return
+        doc = {"rev": self.rev, "applied": self.applied, "app": self.app, "since": self.since,
+               "busy": self.busy, "lastError": self.last_error, "watcherPid": os.getpid() if alive else None, "codeStamp": CODE_STAMP}
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            tmp = BCORNE_STATE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f)
+            os.replace(tmp, BCORNE_STATE)
+        except OSError:
+            pass
+
+    # ---- helper calls
+    def drop_helper(self):
+        h, self.helper = self.helper, None
+        self.helper_buf = b""
+        if h is not None:
+            h.kill()
+            h.wait()
+            for f in (h.stdin, h.stdout, h.stderr):
+                f.close()
+
+    def serve_helper(self):
+        """One long-lived helper: no interpreter start on a focus change. Restarted when it dies or its file changes."""
+        try:
+            stamp = os.stat(self.ctl).st_mtime_ns
+        except OSError:
+            stamp = None
+        if self.helper is None or self.helper.poll() is not None or stamp != self.helper_stamp:
+            self.drop_helper()
+            self.helper = subprocess.Popen([self.ctl, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           env=dict(os.environ, RIGSET_BCORNE_LIVE="1"))
+            os.set_blocking(self.helper.stderr.fileno(), False)
+            self.helper_stamp = stamp
+        return self.helper
+
+    def call(self, verb, timeout=60, repaint=False):
+        if self.w.dry:
+            print("PLAN\tbcorne\t%s\t%s\t%s" % (self.app if verb == "profile-apply" else "-", "dh747-bcorne-ctl " + verb,
+                                                 "keys=%s" % self.opts if verb == "profile-apply" else "-"), flush=True)
+            return True, {}
+        args = [verb] + ([self.opts] + (["repaint"] if repaint else []) if verb == "profile-apply" else [])
+        try:
+            h = self.serve_helper()
+            h.stdin.write((json.dumps(args) + "\n").encode())
+            h.stdin.flush()
+            end = time.monotonic() + timeout
+            while b"\n" not in self.helper_buf:
+                if not select.select([h.stdout], [], [], max(0.0, end - time.monotonic()))[0]:
+                    raise ValueError("no answer in %ds" % timeout)
+                data = os.read(h.stdout.fileno(), 65536)
+                if not data:
+                    raise ValueError("the helper ended")
+                self.helper_buf += data
+            line, self.helper_buf = self.helper_buf.split(b"\n", 1)
+            r = json.loads(line)
+            try:
+                err = os.read(h.stderr.fileno(), 65536)
+            except BlockingIOError:
+                err = b""
+            for e in err.decode("utf-8", "replace").splitlines():
+                self.w.log("bcorne: %s" % e[:200])
+        except (OSError, ValueError) as e:
+            self.drop_helper()
+            return False, {"error": "bcorne-ctl: %s" % e}
+        return bool(r.get("ok")), r
+
+    # ---- held keys: the board is never rewritten under a key that is down (it would stick)
+    def held(self):
+        fake = self.w.a.get("held")
+        if fake:
+            try:
+                with open(fake) as f:
+                    return bool(f.read().strip())
+            except OSError:
+                return False
+        if self.w.dry or os.environ.get("BORNE_FAKE") == "1":
+            return False
+        if not self.kfds:
+            for n in board_inputs():
+                try:
+                    self.kfds.append(os.open(n, os.O_RDONLY | os.O_NONBLOCK))
+                except OSError as e:
+                    self.w.log("bcorne: cannot read %s, switching without the held-key check on it: %s" % (n, e))
+        down = False
+        for fd in self.kfds:
+            try:
+                while os.read(fd, 4096):        # drained so select() only wakes on something new; the events are thrown away
+                    pass
+            except OSError:
+                pass
+            try:
+                bits = bytearray(96)
+                fcntl.ioctl(fd, EVIOCGKEY, bits)
+                down = down or any(bits)
+            except OSError:
+                pass
+        return down
+
+    def close_keys(self):
+        for fd in self.kfds:
+            os.close(fd)
+        self.kfds = []
+
+    def blocked_by_keys(self, focus=False, force=False):
+        if self.held():
+            if self.waiting is None:
+                self.w.log("bcorne: a key is down, switching when all are up")
+            self.waiting = (focus, force)
+            return True
+        self.waiting = None
+        self.close_keys()
+        return False
+
+    # ---- is the player still in the game?
+    def hypr(self, what, key):
+        """`hyprctl -j <what>`; None when unknown. --clients / --workspace files stand in for it (tests)."""
+        try:
+            if self.w.a.get(key):
+                with open(self.w.a.get(key)) as f:
+                    return json.load(f)
+            return json.loads(subprocess.run(["hyprctl", "-j", what], capture_output=True, text=True, timeout=5).stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    def still_in_game(self):
+        """A focus that matches no game is not always leaving it: the game's own helper windows, and focus on nothing
+        (Wine/anti-cheat windows without a class) while the game's workspace is still the one on screen."""
+        s = self.session
+        if not s:
+            return False
+        cls = self.w.window[0]
+        if cls:
+            return s["by"] == "class" and (family(cls) == family(s["cls"]) or bool(s["addr"] and self.addr == s["addr"]))
+        clients = self.hypr("clients", "clients")
+        if not isinstance(clients, list):
+            return True                       # unknown: never restore on a guess
+        game = [c for c in clients if s["addr"] and str(c.get("address", "")).lower().lstrip("0x") == s["addr"].lower().lstrip("0x")]
+        game = game or [c for c in clients if family(str(c.get("class", ""))) == family(s["cls"])]
+        if not game:
+            return False
+        ws = self.hypr("activeworkspace", "workspace")
+        here = (game[0].get("workspace") or {}).get("id")
+        if not isinstance(ws, dict) or here is None:
+            return True
+        return ws.get("id") == here
+
+    def light_result(self, r):
+        """The rainbow is how Gaming is seen: while its write has not been confirmed, tick() tries again every RETRY_S."""
+        err = r.get("light_error")
+        self.light_at = time.monotonic() + self.RETRY_S if err else None
+        self.last_error = ("LED rainbow failed: %s" % err)[:160] if err else None
+        if err:
+            self.w.log("bcorne: LED rainbow failed: %s (retry in %ds)" % (err, self.RETRY_S))
+
+    def relight(self, repaint):
+        """The same apply again: the keys are already right, so only the lighting is written."""
+        ok, r = self.call("profile-apply", repaint=repaint)
+        self.light_result(r if ok else {"light_error": r.get("error", "apply failed")})
+        self.rev += 1
+        self.write_state()
+
+    def do_apply(self, app, opts):
+        self.app, self.opts = app, opts
+        self.busy = "on"
+        self.write_state()
+        ok, r = self.call("profile-apply")
+        self.busy = None
+        if ok:
+            self.applied, self.since, self.last_error, self.need_restore = True, time.strftime("%H:%M"), None, False
+            self.w.log("bcorne: game layout for %s" % app)
+            self.light_result(r)
+        else:
+            self.last_error = str(r.get("error", "apply failed"))[:160]
+            self.need_restore = self.backup_exists()      # any failure (timeout, crash, unplug, rollback) with a backup left: the tick restores it
+            self.applied = False
+            self.w.log("bcorne: apply failed: %s" % self.last_error)
+        self.rev += 1
+        self.write_state()
+
+    def do_restore(self):
+        self.busy = "off"
+        self.write_state()
+        ok, r = self.call("profile-restore")
+        self.busy = None
+        if ok:
+            self.applied, self.app, self.since, self.last_error, self.need_restore = False, None, None, None, False
+            self.w.log("bcorne: normal layout restored")
+            self.rev += 1
+            self.write_state()
+        else:
+            self.last_error = str(r.get("error", "restore failed"))[:160]
+            self.need_restore = True
+            self.retry_at = time.monotonic() + self.RETRY_S
+            self.w.log("bcorne: restore failed: %s (retry in %ds)" % (self.last_error, self.RETRY_S))
+            self.write_state()
+        return ok
+
+    def shutdown(self):
+        """The watcher stops (SIGTERM from `apps off`, systemctl stop or restart-appwatch): a game map on the board goes back first. Bounded; a failure keeps the backup for the crash guard."""
+        if self.w.dry or getattr(self, "down", False):
+            return
+        self.down = True
+        if self.applied or self.backup_exists():
+            end = time.monotonic() + 5
+            while self.held():
+                if time.monotonic() > end:
+                    self.w.log("bcorne: keys still down, restore left to the next start")
+                    self.close_keys()
+                    self.drop_helper()
+                    return
+                time.sleep(0.01)
+            ok, r = self.call("profile-restore", timeout=30)
+            self.w.log("bcorne: restore on stop %s" % ("done" if ok else "failed: " + str(r.get("error", ""))[:100]))
+            if ok:
+                self.applied, self.app, self.since, self.last_error, self.need_restore = False, None, None, None, False
+
+    def evaluate(self, focus=False, force=False):
+        """One apply when a game gets focus, one restore when the player leaves it. `force` (a rules edit) skips the session."""
+        if self.w.window is None:
+            return                     # focus unknown (hyprctl failed): never restore a game map on a guess
+        want = self.want()
+        if want is not None:
+            cls = self.w.window[0]
+            s = self.session
+            same = (self.applied and not force and s is not None and s["by"] == "class" and family(cls) == family(s["cls"])
+                    and want[1] in (self.opts, "{}"))
+            if same or (self.applied and (self.app, self.opts) == want):
+                self.waiting = None
+                self.close_keys()
+                self.session = {"addr": self.addr or "", "cls": cls, "by": self.by}
+            elif not self.blocked_by_keys(focus, force):
+                self.session = {"addr": self.addr or "", "cls": cls, "by": self.by}
+                self.do_apply(*want)
+            return
+        if self.applied or self.backup_exists():
+            stay = focus and self.applied and self.cfg()["after"] == "stay" and self.w.window != ("", "")
+            if stay or (not force and self.applied and self.still_in_game()):
+                self.waiting = None
+                self.close_keys()
+                return
+            if not self.blocked_by_keys(focus, force):
+                self.w.log("bcorne: leaving the game, focus on %r" % (self.w.window[0] or "(no class)"))
+                self.session = None
+                self.do_restore()
+        else:
+            self.waiting = None
+            self.close_keys()
+
+    # ---- events
+    def on_window(self):
+        # no debounce: the PRO X game profile (Store.qml evaluateAuto) switches on the activewindow event itself, restore after 1 ms.
+        # 20 ms only so activewindowv2 (the window address, sent right after) is read before the game is looked up.
+        self.deadline = time.monotonic() + 0.02
+
+    def on_addr(self, addr):
+        self.addr = addr
+        if self.deadline is not None:
+            self.deadline = time.monotonic()
+
+    def due(self, now):
+        if self.waiting is not None and self.deadline is None:
+            if not self.held():
+                self.evaluate(*self.waiting)        # the focus of THIS moment decides
+        if self.deadline is not None and now >= self.deadline:
+            self.deadline = None
+            self.evaluate(focus=True)
+
+    def rules_changed(self):
+        if self.deadline is None:      # no focus change pending: turning the section off, or a rule off, restores at once
+            self.evaluate(force=True)
+
+    def tick(self, now):
+        here = True if self.w.dry else hidraw_present(BCORNE_SPEC, self.w.a.get("hidraw") or "/sys/class/hidraw")
+        back = self.board is False and here
+        self.board = here
+        if self.applied and not self.w.dry and here and self.deadline is None and (back or (self.light_at is not None and time.monotonic() >= self.light_at)) and not self.held():
+            self.relight(repaint=back)         # a re-plugged board comes up with its saved lighting, not the rainbow
+        if not self.need_restore:
+            return
+        if not self.backup_exists():
+            self.need_restore = False
+            return
+        if self.deadline is None and self.waiting is None and here and (back or now >= self.retry_at) and not self.held():
+            self.retry_at = now + self.RETRY_S      # a missed restore: retried while any backup exists, also with the section off
+            self.do_restore()
+
+
+class Watch:
+    def __init__(self, a):
+        self.a = a
+        self.dry = a["dry"]
+        self.rules_path = a["rules"]
+        self.rules_mtime = None
+        self.doc = {}
+        self.dev = {k: Dev(k) for k in DEVICES}
+        self.window = None
+        self.started_bc = False
+        self.deadline = None
+        self.next_tick = 0.0
+        self.rx = {}
+        self.bad_rx = set()
+        self.fake = None
+        self.bc = Bcorne(self)
+        self.logfile = None
+        self.status_json = None
+        self.started = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if a["fake"]:
+            with open(a["fake"]) as f:
+                self.fake = json.load(f)
+        if not self.dry:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            self.logfile = a["log"]
+            try:
+                if os.path.getsize(self.logfile) > 512 * 1024:
+                    os.replace(self.logfile, self.logfile + ".1")
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------ output
+    def log(self, msg):
+        line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+        if self.dry:
+            print(line, flush=True)
+        elif self.logfile:
+            try:
+                with open(self.logfile, "a") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass
+
+    def write_status(self, running=True):
+        if self.dry:
+            return
+        doc = {"running": running, "pid": os.getpid(), "started": self.started, "dry_run": self.dry,
+               "window": {"class": self.window[0], "title": self.window[1]} if self.window else None,
+               "devices": {k: {"present": d.present, "rule": d.rule_name if d.in_rule else None, "pending": d.pending, "last": d.last}
+                           for k, d in self.dev.items()}}
+        s = json.dumps(doc, sort_keys=True)
+        if s == self.status_json and running:
+            return
+        self.status_json = s
+        path = os.path.join(STATE_DIR, "appwatch-status.json")
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(s)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ rules
+    def load_rules(self, force=False):
+        try:
+            m = os.path.getmtime(self.rules_path)
+        except OSError:
+            m = None
+        if not force and m == self.rules_mtime:
+            return False
+        self.rules_mtime = m
+        doc = {}
+        if m is not None:
+            try:
+                with open(self.rules_path) as f:
+                    doc = json.load(f)
+                if not isinstance(doc, dict):
+                    raise ValueError("top level must be an object")
+            except (OSError, ValueError) as e:
+                self.log("rules: cannot read %s: %s" % (self.rules_path, e))
+                doc = {}
+        self.doc = doc
+        n = sum(len(doc.get(k, [])) for k in DEVICES if isinstance(doc.get(k), list))
+        self.log("rules: loaded %d rule(s)%s" % (n, "" if m is not None else " (no file)"))
+        if hasattr(self, "bc") and self.started_bc:
+            self.bc.rules_changed()
+        return True
+
+    def rules_for(self, devkey):
+        r = self.doc.get(devkey)
+        return [x for x in r if isinstance(x, dict)] if isinstance(r, list) else []
+
+    def match_rule(self, devkey, cls, title):
+        for r in self.rules_for(devkey):
+            if r.get("enabled") is False:
+                continue
+            pat = r.get("match")
+            if not isinstance(pat, str) or not pat:
+                continue
+            rx = self.rx.get(pat)
+            if rx is None and pat not in self.bad_rx:
+                try:
+                    rx = self.rx[pat] = re.compile(pat, re.I)
+                except re.error as e:
+                    self.bad_rx.add(pat)
+                    self.log("rules: bad regex %r: %s" % (pat, e))
+            if rx is None:
+                continue
+            text = title if r.get("by") == "title" else cls
+            if rx.search(text or ""):
+                return r
+        return None
+
+    # ------------------------------------------------------------ devices
+    def is_present(self, d):
+        if self.fake is not None:
+            return d.spec["kind"] not in self.a["asleep"]
+        return hidraw_present(d.spec)
+
+    def read_device(self, d):
+        if self.fake is not None:
+            info = self.fake.get(d.spec["kind"])
+            return (info, "") if info else (None, "no fake state")
+        ok, r = self.run_logi(d, ["read"])
+        return (r, "") if ok else (None, r.get("error", "read failed") if isinstance(r, dict) else str(r))
+
+    def run_logi(self, d, args):
+        try:
+            p = subprocess.run([self.a["logi"] or LOGI, d.spec["kind"]] + args, capture_output=True, text=True, timeout=25)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, {"error": "logi-ctl: %s" % e}
+        try:
+            r = json.loads(p.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return False, {"error": "no answer from logi-ctl"}
+        return bool(r.get("ok")), r
+
+    def fail(self, d, why):
+        d.known = None
+        d.pending = True
+        d.fails += 1
+        d.retry_at = time.monotonic() + min(60, 4 * 2 ** (d.fails - 1))
+        d.last = {"t": time.strftime("%H:%M:%S"), "text": why, "ok": False}
+        self.log("%s: %s (retry in %ds)" % (d.key, why, int(d.retry_at - time.monotonic())))
+
+    def apply(self, d, ask=False):
+        cfg = self.rules_for(d.key)
+        dflt = default_for(self.doc, d.key)
+        if (not cfg and not dflt) or self.window is None:
+            return
+        cls, title = self.window
+        rule = self.match_rule(d.key, cls, title)
+        probed = None
+        if not self.is_present(d):
+            # the sysfs scan is a hint, not the judge: logi-ctl also reaches the device through a receiver and wakes a
+            # sleeping BLE one (answers 2-3 s late). Ask only on a change that has a rule to apply (ask=True: a focus
+            # change that matches a rule), once per change, never on a timer: each ask wakes the device and blocks us.
+            if ask and rule is not None:
+                probed = self.read_device(d)
+            if probed is None or probed[0] is None:
+                if not d.pending or d.present is not False:
+                    self.log("%s: no hidraw node and no answer (asleep or away), waiting for it" % d.key)
+                d.pending = True
+                d.present = False
+                d.known = None
+                return
+        d.present = True
+        if d.known is None or (rule is not None and not d.in_rule):
+            info, err = probed if probed else self.read_device(d)
+            if info is None:
+                self.fail(d, "read failed: %s" % err)
+                return
+            d.known, d.meta = canon(d.key, info)
+            if not d.in_rule:
+                d.baseline = dict(d.known)
+        rflat = flatten(d.key, rule) if rule else {}
+        managed = set(dflt) | set(rflat)
+        for r in cfg:
+            managed |= set(flatten(d.key, r))
+        target = {}
+        for k in managed:
+            if k in rflat:
+                target[k] = rflat[k]
+            elif k in dflt:
+                target[k] = dflt[k]
+            elif d.baseline and k in d.baseline:
+                target[k] = d.baseline[k]
+        name = (rule.get("name") or rule.get("match")) if rule else None
+        acts = plan(d.key, target, d.known, d.meta, lambda m: self.log("%s: %s" % (d.key, m)))
+        label = name if rule else "default"
+        if acts:
+            self.log("%s: %s -> %s" % (d.key, label, ", ".join(" ".join(a[0]) for a in acts)))
+        ok_all = True
+        done = []
+        for args, upd in acts:
+            cmd = [d.spec["kind"], "set"] + args
+            if self.dry:
+                print("PLAN\t%s\t%s\t%s" % (d.key, label, " ".join(["logi-ctl"] + cmd)), flush=True)
+                d.known.update(upd)
+                done.append(" ".join(args))
+                continue
+            ok, r = self.run_logi(d, ["set"] + args)
+            if ok:
+                d.known.update(upd)
+                done.append(" ".join(args))
+            else:
+                ok_all = False
+                self.fail(d, "set %s failed: %s" % (" ".join(args), r.get("error", "?")))
+                break
+        if ok_all:
+            d.in_rule = rule is not None
+            d.rule_name = name
+            d.pending = False
+            d.fails = 0
+            if done:
+                d.last = {"t": time.strftime("%H:%M:%S"), "text": ", ".join(done) + " (" + str(label) + ")", "ok": True}
+
+    def apply_all(self):
+        for d in self.dev.values():
+            self.apply(d, ask=True)
+        self.write_status()
+
+    # ------------------------------------------------------------ events
+    def on_window(self, cls, title):
+        self.window = (cls, title)
+        self.deadline = time.monotonic() + self.a["debounce"] / 1000.0
+        self.bc.on_window()
+
+    def tick(self):
+        now = time.monotonic()
+        self.next_tick = now + 1.0
+        changed = self.load_rules()
+        self.bc.tick(now)
+        for d in self.dev.values():
+            if not (self.rules_for(d.key) or default_for(self.doc, d.key)):
+                continue
+            here = self.is_present(d)
+            if d.sysfs is not None and here != d.sysfs:
+                self.log("%s: %s" % (d.key, "back (hidraw node is there)" if here else "gone (asleep or off)"))
+                d.known = None
+                d.pending = True
+                d.retry_at = 0.0
+            d.sysfs = here
+            if here:
+                d.present = True       # an absent node is not "asleep" by itself: apply() asks the device before it says so
+        if changed:
+            self.apply_all()
+            return
+        for d in self.dev.values():
+            if d.pending and now >= d.retry_at:
+                self.apply(d)
+        self.write_status()
+
+    def connect(self):
+        path = self.a["socket"] or hypr_socket()
+        if not path:
+            return None
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(path)
+        except OSError:
+            s.close()
+            return None
+        s.setblocking(False)
+        return s
+
+    def initial_window(self):
+        if self.a["no_initial"]:
+            return
+        try:
+            p = subprocess.run(["hyprctl", "-j", "activewindow"], capture_output=True, text=True, timeout=5)
+            w = json.loads(p.stdout)
+            if isinstance(w, dict):
+                if w.get("class"):
+                    self.window = (str(w["class"]), str(w.get("title", "")))
+                    self.deadline = time.monotonic()
+                    if w.get("address"):
+                        self.bc.on_addr(str(w["address"]))      # so pid_of() finds the game that already has focus
+                else:
+                    self.window = ("", "")                      # empty workspace
+                self.bc.on_window()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+
+    def run(self):
+        self.log("start%s, rules %s" % (" (dry-run)" if self.dry else "", self.rules_path))
+        self.load_rules(force=True)
+        self.started_bc = True
+        self.bc.write_state()
+        self.bc.on_window()            # crash guard: a backup left by a dead watcher is restored once no game has focus
+        sock, buf, eof, next_conn = None, b"", False, 0.0
+        while True:
+            now = time.monotonic()
+            if sock is None and not eof and now >= next_conn:
+                sock = self.connect()
+                if sock is None:
+                    if self.a["exit_on_eof"]:
+                        self.log("no Hyprland socket")
+                        return 1
+                    next_conn = now + 2
+                else:
+                    buf = b""
+                    self.log("listening on Hyprland socket2")
+                    self.initial_window()
+            if eof and self.deadline is None and self.bc.deadline is None:
+                return 0
+            timeout = max(0.0, self.next_tick - now)
+            if self.deadline is not None:
+                timeout = min(timeout, max(0.0, self.deadline - now))
+            if self.bc.deadline is not None:
+                timeout = min(timeout, max(0.0, self.bc.deadline - now))
+            if self.bc.waiting is not None:
+                timeout = min(timeout, 0.01)      # the key events wake us; the poll covers a grabbed device
+            if sock is not None:
+                r = select.select([sock] + self.bc.kfds, [], [], timeout)[0]
+                r = [x for x in r if x is sock]
+            else:
+                time.sleep(min(timeout, 0.2))
+                r = []
+            if r:
+                try:
+                    data = sock.recv(65536)
+                except BlockingIOError:
+                    data = None
+                except OSError:
+                    data = b""
+                if data == b"":
+                    sock.close()
+                    sock = None
+                    self.log("Hyprland socket closed")
+                    if self.a["exit_on_eof"]:
+                        eof = True
+                elif data:
+                    buf += data
+                    *lines, buf = buf.split(b"\n")
+                    for line in lines:
+                        t = line.decode("utf-8", "replace")
+                        if t.startswith("activewindow>>"):
+                            cls, _, title = t[len("activewindow>>"):].partition(",")
+                            self.bc.addr = None                 # the address of the NEW window follows in activewindowv2
+                            if cls:
+                                self.on_window(cls, title)
+                            else:                       # no window has focus: only the gaming profile cares
+                                self.window = ("", "")
+                                self.bc.on_window()
+                        elif t.startswith(("workspace>>", "focusedmon>>", "closewindow>>")):
+                            if self.bc.applied and self.window == ("", ""):
+                                self.bc.on_window()          # a session kept on empty focus: is the game still on screen?
+                        elif t.startswith("activewindowv2>>"):
+                            self.bc.on_addr(t[len("activewindowv2>>"):].strip())
+            now = time.monotonic()
+            self.bc.due(now)
+            if self.deadline is not None and now >= self.deadline:
+                self.deadline = None
+                self.apply_all()
+            if now >= self.next_tick:
+                self.tick()
+
+
+def main():
+    argv = sys.argv[1:]
+    a = {"dry": False, "socket": None, "rules": os.path.join(STATE_DIR, "apps.json"), "debounce": 300,
+         "exit_on_eof": False, "fake": None, "logi": None, "asleep": set(), "no_initial": False,
+         "bcorne_ctl": None, "held": None, "workspace": None, "clients": None, "hidraw": None,
+         "log": os.path.join(STATE_DIR, "appwatch.log")}
+    i = 0
+    while i < len(argv):
+        x = argv[i]
+        if x == "--dry-run":
+            a["dry"] = True
+        elif x == "--exit-on-eof":
+            a["exit_on_eof"] = True
+        elif x == "--no-initial":
+            a["no_initial"] = True
+        elif x == "--initial":
+            a["force_initial"] = True       # tests: read the focused window at start even with a --socket (hyprctl is a stub on PATH)
+        elif x in ("--socket", "--rules", "--debounce", "--fake-state", "--asleep", "--logi", "--bcorne-ctl", "--held", "--workspace", "--clients", "--games", "--hidraw") and i + 1 < len(argv):
+            i += 1
+            v = argv[i]
+            if x == "--socket":
+                a["socket"] = v
+                a["no_initial"] = True
+            elif x == "--rules":
+                a["rules"] = v
+            elif x == "--debounce":
+                a["debounce"] = int(v)
+            elif x == "--fake-state":
+                a["fake"] = v
+            elif x in ("--bcorne-ctl", "--held", "--workspace", "--clients", "--games", "--hidraw"):
+                a[x[2:].replace("-", "_")] = v
+            elif x == "--logi":
+                a["logi"] = v          # tests: a stand-in for logi-ctl
+            else:
+                a["asleep"] = set(s for s in v.split(",") if s)
+        else:
+            die("unknown argument: " + x)
+        i += 1
+    if a.get("force_initial"):
+        a["no_initial"] = False
+    w = Watch(a)
+
+    def bye(*_):
+        w.log("stop")
+        w.bc.shutdown()
+        w.write_status(running=False)
+        w.bc.write_state(alive=False)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+    try:
+        rc = w.run()
+    finally:
+        w.write_status(running=False)
+        w.bc.write_state(alive=False)
+    sys.exit(rc or 0)
+
+
+if __name__ == "__main__":
+    main()

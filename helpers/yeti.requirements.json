@@ -1,0 +1,116 @@
+{
+ "device": "yeti",
+ "name": "Blue Yeti Nano",
+ "requirements": [
+  {
+   "id": "udev-yeti",
+   "what": {
+    "en": "Permission to use the microphone knob and controls",
+    "es": "Permiso para usar la rueda y los controles del micrófono"
+   },
+   "check": [
+    [
+     "@hidraw-writable",
+     "046D:0AB1"
+    ],
+    [
+     "@input-readable",
+     "Blue Microphones Yeti Nano Consumer Control"
+    ]
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/61-sirallap-rigset-yeti.rules",
+      "source": "udev/61-sirallap-rigset-yeti.rules"
+     }
+    ],
+    "trigger": [
+     "hidraw",
+     "input"
+    ],
+    "legacy": {
+     "path": "/etc/udev/rules.d/61-serallap-rigset.rules",
+     "after_all": [
+      "/etc/udev/rules.d/61-sirallap-rigset-mx-master.rules",
+      "/etc/udev/rules.d/61-sirallap-rigset-yeti.rules",
+      "/etc/udev/rules.d/61-sirallap-rigset-prox.rules"
+     ]
+    }
+   },
+   "undo": "log",
+   "level": "required"
+  },
+  {
+   "id": "pkg-alsa-utils",
+   "what": {
+    "en": "Audio tools package (alsa-utils)",
+    "es": "Paquete de herramientas de audio (alsa-utils)"
+   },
+   "check": [
+    "@which",
+    "amixer"
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "alsa-utils"
+    ]
+   },
+   "undo": "log",
+   "level": "required",
+   "shared_key": "pkg:alsa-utils"
+  },
+  {
+   "id": "pkg-lsp-lv2",
+   "what": {
+    "en": "Voice effects package (lsp-plugins-lv2)",
+    "es": "Paquete de efectos de voz (lsp-plugins-lv2)"
+   },
+   "check": [
+    "@pkg",
+    "lsp-plugins-lv2"
+   ],
+   "apply": {
+    "kind": "pkg",
+    "pkgs": [
+     "lsp-plugins-lv2"
+    ]
+   },
+   "undo": "log",
+   "level": "optional",
+   "shared_key": "pkg:lsp-plugins-lv2",
+   "degrades": {
+    "en": "voice effects (de-esser, compressor, soft limiter) are off",
+    "es": "los efectos de voz (de-esser, compresor, limitador suave) quedan desactivados"
+   }
+  },
+  {
+   "id": "ladspa-rnnoise",
+   "what": {
+    "en": "Noise reduction plugin (RNNoise)",
+    "es": "Plugin de reducción de ruido (RNNoise)"
+   },
+   "check": [
+    "@file",
+    "~/.local/lib/ladspa/librnnoise_ladspa.so"
+   ],
+   "apply": {
+    "kind": "user",
+    "download": {
+     "url": "https://github.com/werman/noise-suppression-for-voice/releases/download/v1.10/linux-rnnoise.zip",
+     "sha256": "811390b6eb6e28dde023c70590c74d26e74ebb2e595bcf4b95af2341db160e99",
+     "member": "linux-rnnoise/ladspa/librnnoise_ladspa.so",
+     "dest": "~/.local/lib/ladspa/librnnoise_ladspa.so"
+    }
+   },
+   "undo": "log",
+   "level": "optional",
+   "degrades": {
+    "en": "noise reduction is off",
+    "es": "la reducción de ruido queda desactivada"
+   }
+  }
+ ]
+}

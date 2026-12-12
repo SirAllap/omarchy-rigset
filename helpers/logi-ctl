@@ -1,0 +1,1231 @@
+#!/usr/bin/env -S python3 -I
+"""logi-ctl: JSON bridge for Logitech MX Master 3 and MX Keys Mini over Bluetooth HID++ 2.0.
+
+  logi-ctl master read
+  logi-ctl master set dpi N | smartshift <ratchet|free> [threshold 1-50] | hires <on|off>
+                          | wheel-invert <on|off> | thumb-invert <on|off>   [--dry-run]
+  logi-ctl master restore [--dry-run]
+  logi-ctl keys read
+  logi-ctl keys set os <mac|windows|linux> | backlight-level N | backlight-mode <auto|manual> [LEVEL] | backlight-timeout SEC | fn-invert <on|off>   [--dry-run]
+  logi-ctl keys restore [--dry-run]
+  logi-ctl apps status | on | off | set-rules mx-master|mx-keys JSON | set-default mx-master|mx-keys JSON   [--dry-run]
+      per-app rules (rigset-appwatch, transient user unit); on --dry-run starts the daemon in dry-run (it sends nothing)
+  logi-ctl master remap CID mouse:NAME | key:MOD:USAGE | media:CODE | restore   [--dry-run]
+  logi-ctl keys remap CID key:MOD:USAGE | media:CODE | restore   [--dry-run]   (never Easy-Switch 0x00D1-0x00D3, 0x00C2, 0x00C3)
+      one button (CID 0x0052 ...). mouse: = HID++ 0x1B04 remap to another mouse CID (in the mouse, until it powers off);
+      key:/media: = divert + the host helper rigset-remap (works on this PC only). restore = back to the button's own function.
+
+Every command prints exactly one JSON line. Exit 0 when "ok" is true, 1 otherwise.
+The hidraw node is found by HID_ID in sysfs, never by number. Long reports (0x11),
+device index 0xFF, own software id; feature indexes are resolved at run time via IRoot.
+
+Safety: every request goes through a whitelist of (feature id, function). Change host
+(0x1814 fn1), DFU (0x00C2, 0x00C3), reset and every other feature are not in it. 0x1B04 setCidReporting
+(fn 3) is sent only by reprog_set(): temporary flags only (never the persistent bits), only for a control the
+mouse reports as reprogrammable, only to a mouse-button target.
+Before the first real write per device, all readable settings are saved to
+~/.local/state/io.github.sirallap.rigset/<device>-backup.json (never overwritten); "restore" writes them back.
+"""
+import fcntl
+import json
+import os
+import select
+import struct
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402  (shared plumbing, next to this file)
+
+SWID = 0x0D
+DEVIDX = 0xFF
+STATE_DIR = common.STATE_DIR
+
+_LOGI = common.devices()["logitech"]
+DEVICES = {
+    "master": {"slug": "mx-master-3", "bus": common.hexid(_LOGI["master"]["bus"]), "vid": common.hexid(_LOGI["vid"]), "pid": common.hexid(_LOGI["master"]["pid"]),
+               "name_re": _LOGI["master"]["name_re"], "rpid": common.hexid(_LOGI["master"]["receiver_pid"])},
+    "keys": {"slug": "mx-keys-mini", "bus": common.hexid(_LOGI["keys"]["bus"]), "vid": common.hexid(_LOGI["vid"]), "pid": common.hexid(_LOGI["keys"]["pid"]),
+             "name_re": _LOGI["keys"]["name_re"]},
+}
+
+# (feature id, function) pairs that may be sent at all. Anything else raises before touching the device.
+READ_OK = {
+    (0x0000, 0), (0x0000, 1), (0x0001, 0), (0x0001, 1), (0x0003, 0), (0x0003, 1),
+    (0x0005, 0), (0x0005, 1), (0x0005, 2), (0x0007, 0), (0x0007, 1),
+    (0x1000, 0), (0x1004, 0), (0x1004, 1),
+    (0x2201, 0), (0x2201, 1), (0x2201, 2), (0x2110, 0), (0x2121, 0), (0x2121, 1), (0x2150, 0), (0x2150, 1),
+    (0x1814, 0), (0x1815, 0), (0x1815, 1), (0x1815, 3),
+    (0x1982, 0), (0x1982, 2), (0x40A3, 0),
+    (0x1B04, 0), (0x1B04, 1), (0x1B04, 2),
+    (0x4531, 0), (0x4531, 1), (0x4531, 2),
+}
+WRITE_OK = {(0x2201, 3), (0x2110, 1), (0x2121, 2), (0x2150, 2), (0x1982, 1), (0x40A3, 1), (0x1B04, 3), (0x4531, 3)}
+# 0x4531 fn3 setHostPlatform(host 0xFF = current, platform): the keyboard's per-host OS mode, a normal user setting (same as Fn+O / Fn+P), no firmware.
+PLATFORM_MAC = 0x0020   # descriptor OS mask bit for macOS (fn1 answers platform index, then mask in bytes 1-2); every other descriptor is the Windows family (Linux uses it too)
+# 0x1B04 fn3 setCidReporting params: cid(2) flags target(2). flags: bit0 divert, bit1 divert valid; bits 2-3 (persist) and 4-5 (raw XY) are never set.
+REMAP_FLAGS_OK = (0x00, 0x02, 0x03)
+REMAP_MOUSE = {"left": 0x0050, "right": 0x0051, "middle": 0x0052, "back": 0x0053, "forward": 0x0056}
+REMAP_FILE = os.path.join(common.STATE_DIR, "remap.json")   # host side rules: {"0x0052": {"kind":"key","mod":1,"key":6}} (this PC only)
+REMAP_FILE_KEYS = os.path.join(common.STATE_DIR, "remap-keys.json")   # same, for the MX Keys Mini (its CIDs are not the mouse's)
+# never remapped, on any device: Easy-Switch 1-3 (0x00D1-0x00D3) and DFU (0x00C2); on the keyboard also 0x00C3
+NEVER_CIDS = {0x00C2, 0x00D1, 0x00D2, 0x00D3}
+NEVER_CIDS_KEYS = NEVER_CIDS | {0x00C3}
+
+CTRL_NAMES = {
+    0x0050: "Left button", 0x0051: "Right button", 0x0052: "Middle button", 0x0053: "Back", 0x0056: "Forward",
+    0x00C3: "Gesture button", 0x00C4: "Mode shift", 0x00D7: "Virtual gesture button",
+    0x00D1: "Easy-Switch 1", 0x00D2: "Easy-Switch 2", 0x00D3: "Easy-Switch 3",
+    0x00E2: "Backlight down", 0x00E3: "Backlight up", 0x0103: "Dictation", 0x0108: "Emoji", 0x010A: "Screen capture",
+    0x011C: "Key 0x011C", 0x00E5: "Play/Pause", 0x00E7: "Mute", 0x00E8: "Volume down", 0x00E9: "Volume up",
+    0x011D: "Key 0x011D", 0x00DE: "F lock", 0x0034: "Fn key",
+}
+
+
+class Fail(Exception):
+    pass
+
+
+class Offline(Fail):
+    """A hidraw node exists (hid-logitech-dj keeps it for a paired mouse that is switched off) but nothing answers the ping."""
+
+
+def fail_obj(e):
+    r = {"ok": False, "error": str(e)}
+    if isinstance(e, Offline):
+        r.update(online=False, code="offline")
+    return r
+
+
+def hx(b):
+    return " ".join("%02x" % x for x in b)
+
+
+def find_nodes(spec, base="/sys/class/hidraw", ids=common.bluez_ids):
+    """hidraw nodes that may be this device, best first: Bluetooth direct, then through a Logitech receiver.
+
+    The kernel gives a BLE mouse that no hid-logitech driver claimed (hid-generic) HID_ID 0005:00000000:00000000,
+    so the ids cannot match: BlueZ's product id (by HID_UNIQ) or the family name does. A receiver-paired mouse is bus 0003 with the mouse's own pid."""
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        raise Fail("no hidraw")
+    ble, rcv = [], []
+    for n in names:
+        try:
+            with open(os.path.join(base, n, "device", "uevent")) as f:
+                kv = dict(l.strip().split("=", 1) for l in f if "=" in l)
+            b, v, p = [int(x, 16) for x in kv.get("HID_ID", "").split(":")]
+        except (OSError, ValueError):
+            continue
+        v, p = v & 0xFFFF, p & 0xFFFF
+        if b == spec["bus"] and (v, p) == (spec["vid"], spec["pid"]):
+            ble.append("/dev/" + n)
+        elif b == spec["bus"] and (v, p) == (0, 0) and common.ble_zero_match(spec, kv, ids):
+            ble.append("/dev/" + n)
+        elif b == 3 and (v, p) == (spec["vid"], spec.get("rpid", -1)):
+            rcv.append("/dev/" + n)
+    if not ble and not rcv:
+        raise Fail("device not connected over Bluetooth or a Logitech receiver to this PC")
+    return ble + rcv
+
+
+PING_WAITS = (1.5, 3.5)   # seconds per ping try on open; the second try also catches an answer that takes 3 s
+
+
+class Dev:
+    def __init__(self, spec):
+        self.spec = spec
+        self.idx = {}   # feature id -> index
+        self.fid = {0: 0x0000}  # index -> feature id
+        err = None
+        silent = False
+        for path in find_nodes(spec):
+            try:
+                self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            except OSError as e:
+                err = "cannot open %s: %s" % (path, e.strerror)
+                silent = False
+                continue
+            self.path = path
+            # IRoot ping (read only): the first node that answers is the one used
+            # a BLE device that sleeps wakes on the first packet and answers a few seconds later: ask again with a longer wait
+            if any(self._xfer(0, 1, bytes([0, 0, 0x5A]), t) is not None for t in PING_WAITS):
+                break
+            self.close()
+            err = "no answer on %s (asleep?)" % path
+            silent = True
+        else:
+            raise (Offline if silent else Fail)(err or "device not connected")
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def drain(self):
+        while select.select([self.fd], [], [], 0)[0]:
+            try:
+                os.read(self.fd, 64)
+            except BlockingIOError:
+                break
+
+    def _xfer(self, idx, fn, params, timeout, expect_reply=True):
+        self.drain()
+        pkt = bytearray(20)
+        pkt[0] = 0x11
+        pkt[1] = DEVIDX
+        pkt[2] = idx
+        pkt[3] = (fn << 4) | SWID
+        pkt[4:4 + len(params)] = params
+        os.write(self.fd, bytes(pkt))
+        end = time.time() + timeout
+        while time.time() < end:
+            if not select.select([self.fd], [], [], max(0, end - time.time()))[0]:
+                break
+            try:
+                r = os.read(self.fd, 64)
+            except BlockingIOError:
+                continue
+            if len(r) < 7 or r[0] not in (0x10, 0x11, 0x12):
+                continue
+            if r[2] == 0xFF and r[3] == idx and r[4] == ((fn << 4) | SWID):
+                raise Fail("device error 0x%02x on feature index %d fn %d" % (r[5], idx, fn))
+            if r[2] == idx and r[3] == ((fn << 4) | SWID):
+                return bytes(r[4:])
+        return None
+
+    def call(self, fid, fn, params=b"", write=False):
+        """Send one whitelisted request and return its reply parameters."""
+        allowed = WRITE_OK if write else READ_OK
+        if (fid, fn) not in allowed:
+            raise Fail("blocked: feature 0x%04X fn %d is not allowed" % (fid, fn))
+        if fid == 0x0000:
+            idx = 0
+        else:
+            idx = self.idx.get(fid)
+            if idx is None:
+                raise Fail("feature 0x%04X not present" % fid)
+        for attempt in range(3):   # a mouse that sleeps may miss the first request
+            r = self._xfer(idx, fn, params, 1.5 + attempt)
+            if r is not None:
+                return r
+        raise Fail("no answer from the device (asleep?)")
+
+    def has(self, fid):
+        return fid in self.idx
+
+    def resolve(self, fids):
+        for fid in fids:
+            r = self.call(0x0000, 0, bytes([fid >> 8, fid & 0xFF]))
+            if r[0] != 0:
+                self.idx[fid] = r[0]
+                self.fid[r[0]] = fid
+
+
+def text(b):
+    return bytes(b).split(b"\x00")[0].decode("ascii", "replace")
+
+
+def read_name(d):
+    n = d.call(0x0005, 0)[0]
+    s = b""
+    while len(s) < n:
+        chunk = d.call(0x0005, 1, bytes([len(s)]))[:16]
+        if not chunk or chunk[0] == 0:
+            break
+        s += chunk[:n - len(s)]
+    return s.decode("ascii", "replace")
+
+
+def read_friendly(d):
+    if not d.has(0x0007):
+        return ""
+    n = d.call(0x0007, 0)[0]
+    s = b""
+    while len(s) < n:
+        chunk = d.call(0x0007, 1, bytes([len(s)]))[1:16]
+        if not chunk or chunk[0] == 0:
+            break
+        s += chunk[:n - len(s)]
+    return s.decode("ascii", "replace")
+
+
+def read_fw(d):
+    n = d.call(0x0003, 0)[0]
+    fw = ""
+    for i in range(n):
+        try:
+            r = d.call(0x0003, 1, bytes([i]))
+        except Fail:
+            continue
+        if (r[0] & 0x0F) == 0 and not fw:   # main application entity
+            fw = "%s%02x.%02x.B%04x" % (text(r[1:4]), r[4], r[5], (r[6] << 8) | r[7])
+    return fw
+
+
+def read_hosts_basic(d):
+    r = d.call(0x1814, 0)
+    return {"count": r[0], "current": r[1]}
+
+
+def read_controls(d):
+    n = d.call(0x1B04, 0)[0]
+    out = []
+    for i in range(n):
+        r = d.call(0x1B04, 1, bytes([i]))
+        cid = (r[0] << 8) | r[1]
+        rep = d.call(0x1B04, 2, bytes([r[0], r[1]]))
+        out.append({
+            "cid": "0x%04X" % cid, "tid": "0x%04X" % ((r[2] << 8) | r[3]), "flags": r[4], "group": r[6],
+            "name": CTRL_NAMES.get(cid, "Control 0x%04X" % cid),
+            "reprogrammable": bool(r[4] & 0x10), "divertable": bool(r[4] & 0x20),
+            "reporting": rep[2], "remap": "0x%04X" % ((rep[3] << 8) | rep[4]),
+        })
+    return out
+
+
+def remap_file(kind="master"):
+    return REMAP_FILE_KEYS if kind == "keys" else REMAP_FILE
+
+
+def remap_rules(kind="master"):
+    try:
+        with open(remap_file(kind)) as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remap_save(rules, kind="master"):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    path = remap_file(kind)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rules, f, indent=1)
+    os.replace(tmp, path)
+
+
+def parse_action(txt):
+    """'mouse:back' | 'key:MOD:USAGE' | 'media:CODE' -> dict, or None for 'restore'."""
+    if txt == "restore":
+        return None
+    kind, _, rest = txt.partition(":")
+    try:
+        if kind == "mouse" and rest in REMAP_MOUSE:
+            return {"kind": "mouse", "name": rest}
+        if kind == "key":
+            mod, _, key = rest.partition(":")
+            mod, key = int(mod, 0), int(key, 0)
+            if 0 <= mod <= 15 and 0x04 <= key <= 0x65:
+                return {"kind": "key", "mod": mod, "key": key}
+        if kind == "media" and 0 < int(rest, 0) <= 0xFFFF:
+            return {"kind": "media", "code": int(rest, 0)}
+    except ValueError:
+        pass
+    raise Fail("unknown action: " + txt)
+
+
+def reprog_set(d, cid, flags, target):
+    """The only sender of 0x1B04 fn3. Temporary only: persistent bits never go out."""
+    if flags not in REMAP_FLAGS_OK:
+        raise Fail("blocked: remap flags 0x%02x" % flags)
+    if cid in NEVER_CIDS:
+        raise Fail("blocked: remap control 0x%04X" % cid)
+    if target != cid and target not in REMAP_MOUSE.values():
+        raise Fail("blocked: remap target 0x%04X" % target)
+    d.call(0x1B04, 3, bytes([cid >> 8, cid & 0xFF, flags, target >> 8, target & 0xFF]), write=True)
+
+
+def listener_blocker():
+    """Why a diverted key could not be turned into a key press on this PC, or "" when it can."""
+    if not os.path.exists("/dev/uinput"):
+        return "/dev/uinput is missing"
+    if not os.access("/dev/uinput", os.W_OK):
+        return "no write access to /dev/uinput"
+    if not os.access(os.path.join(os.path.dirname(os.path.realpath(__file__)), "rigset-remap"), os.X_OK):
+        return "rigset-remap helper is missing"
+    return ""
+
+
+def do_remap(d, args, dry, kind="master"):
+    """remap CID ACTION: change one button. Nothing else is written. On the keyboard only key:/media:/restore."""
+    try:
+        cid = int(args[0], 0)
+        act = parse_action(args[1])
+    except IndexError:
+        raise Fail("usage: remap CID ACTION")
+    except ValueError:
+        raise Fail("cid must be a number")
+    if cid in (NEVER_CIDS_KEYS if kind == "keys" else NEVER_CIDS):
+        raise Fail("control 0x%04X is never remapped" % cid)
+    if kind == "keys" and act is not None and act["kind"] == "mouse":
+        raise Fail("a keyboard key cannot become a mouse button")
+    d.resolve([0x1B04])
+    if not d.has(0x1B04):
+        raise Fail("this device has no reprogrammable controls")
+    ctl = next((c for c in read_controls(d) if int(c["cid"], 16) == cid), None)
+    if ctl is None or not ctl["reprogrammable"]:
+        raise Fail("control 0x%04X cannot be remapped" % cid)
+    key = "0x%04X" % cid
+    rules = remap_rules(kind)
+    if act is None or act["kind"] == "mouse":
+        flags, target = 0x02, (cid if act is None else REMAP_MOUSE[act["name"]])
+        rules.pop(key, None)
+    else:
+        if not ctl["divertable"]:
+            raise Fail("control 0x%04X cannot be diverted" % cid)
+        why = listener_blocker()
+        if why:   # never save a key nobody will answer
+            raise Fail("not active: " + why)
+        flags, target = 0x03, cid
+        rules[key] = act
+    sent = "1B04 fn3 %s" % hx(bytes([cid >> 8, cid & 0xFF, flags, target >> 8, target & 0xFF]))
+    if not dry:
+        reprog_set(d, cid, flags, target)
+        remap_save(rules, kind)
+    return {"dry_run": dry, "set": "remap", "cid": key, "action": act or "restore", "would_send" if dry else "sent": sent}
+
+
+def level_word(pct):
+    return "Full" if pct >= 90 else "High" if pct >= 60 else "Normal" if pct >= 30 else "Low" if pct >= 10 else "Critical"
+
+
+def read_battery_master(d):
+    r = d.call(0x1000, 0)
+    st = r[2]
+    return {"pct": r[0], "level": level_word(r[0]), "next": r[1], "status": st,
+            "charging": st in (1, 2, 4), "full": st == 3}
+
+
+def read_dpi(d):
+    n = d.call(0x2201, 0)[0]
+    lst = d.call(0x2201, 1, b"\x00")
+    words = [(lst[i] << 8) | lst[i + 1] for i in range(1, 15, 2)]
+    vals, step = [], 50
+    for w in words:
+        if w == 0:
+            break
+        if (w & 0xE000) == 0xE000:
+            step = w & 0x1FFF
+        else:
+            vals.append(w)
+    cur = d.call(0x2201, 2, b"\x00")
+    return {"sensors": n, "cur": (cur[1] << 8) | cur[2], "default": (cur[3] << 8) | cur[4],
+            "min": vals[0] if vals else 200, "max": vals[-1] if vals else 4000, "step": step}
+
+
+def read_smartshift(d):
+    r = d.call(0x2110, 0)
+    return {"mode": "free" if r[0] == 1 else "ratchet", "mode_raw": r[0], "threshold": r[1], "default": r[2]}
+
+
+def read_wheel(d):
+    m = d.call(0x2121, 1)[0]
+    return {"hires": bool(m & 2), "invert": bool(m & 4), "divert": bool(m & 1), "raw": m}
+
+
+def read_thumb(d):
+    r = d.call(0x2150, 1)
+    return {"invert": bool(r[1]), "divert": bool(r[0] & 1), "raw": [r[0], r[1]]}
+
+
+def read_battery_keys(d):
+    r = d.call(0x1004, 1)
+    word = "Full" if r[1] & 8 else "Good" if r[1] & 4 else "Low" if r[1] & 2 else "Critical"
+    return {"pct": r[0], "level": word, "status": r[2], "charging": r[2] in (1, 2), "full": r[2] == 3, "external_power": bool(r[3])}
+
+
+def read_backlight(d):
+    r = d.call(0x1982, 0)
+    en, opt, sup, eff, lvl, dho, dhi, dpow = struct.unpack("<BBBHBHHH", r[:12])
+    levels = d.call(0x1982, 2)[0]
+    mode = (opt >> 3) & 3
+    return {"enabled": bool(en), "mode": "auto" if mode == 1 else ("manual" if mode == 3 else "mode%d" % mode),
+            "mode_raw": mode, "options": opt, "supported": sup, "effects": eff, "level": lvl, "levels": levels,
+            "dho": dho, "dhi": dhi, "dpow": dpow, "raw": hx(r[:12])}
+
+
+def read_hosts_keys(d):
+    basic = read_hosts_basic(d)
+    info = d.call(0x1815, 0)
+    n = info[2] or basic["count"]
+    hosts = []
+    for h in range(n):
+        i = d.call(0x1815, 1, bytes([h]))
+        nlen = i[4]
+        s = b""
+        off = 0
+        while off < nlen:
+            c = d.call(0x1815, 3, bytes([h, off]))
+            piece = c[2:16]
+            if not piece or piece[0] == 0:
+                break
+            s += piece[:nlen - off]
+            off = len(s)
+        hosts.append({"index": h, "paired": i[1] != 0, "bus": i[2], "name": s.decode("utf-8", "replace")})
+    return {"count": basic["count"], "current": basic["current"], "hosts": hosts}
+
+
+def read_platform(d):
+    """MultiPlatform 0x4531: the current host's OS mode as 'mac' or 'windows' (the index the keyboard holds, mapped through its own descriptors)."""
+    n = d.call(0x4531, 0)[2]
+    descs = {}
+    for i in range(n):
+        r = d.call(0x4531, 1, bytes([i]))
+        descs[r[0]] = "mac" if ((r[1] << 8) | r[2]) & PLATFORM_MAC else "windows"
+    host = read_hosts_basic(d)["current"] if d.has(0x1814) else 0xFF
+    cur = d.call(0x4531, 2, bytes([host]))[2]   # reply: host, flag (always 1), platform index, ...
+    return {"os": descs.get(cur), "index": cur, "host": host, "choices": sorted(set(descs.values())), "map": {k: descs[k] for k in sorted(descs)}}
+
+
+def read_fn_invert(d, host):
+    r = d.call(0x40A3, 0, bytes([host]))
+    return {"host": host, "on": bool(r[1])}
+
+
+def read_master(d):
+    d.resolve([0x0003, 0x0005, 0x0007, 0x1000, 0x1B04, 0x1814, 0x2201, 0x2110, 0x2121, 0x2150])
+    out = {"name": read_friendly(d) or read_name(d), "fw": read_fw(d)}
+    for key, fid, fn in (("battery", 0x1000, read_battery_master), ("dpi", 0x2201, read_dpi),
+                         ("smartshift", 0x2110, read_smartshift), ("wheel", 0x2121, read_wheel),
+                         ("thumb", 0x2150, read_thumb), ("hosts", 0x1814, read_hosts_basic),
+                         ("controls", 0x1B04, read_controls)):
+        if d.has(fid):
+            out[key] = fn(d)
+    out["remap_rules"] = remap_rules()
+    return sane(out)
+
+
+def sane(out):
+    """A partial read must not reach a page: Easy-Switch count 1-3 (current inside it), battery 0-100. Bad group = left out."""
+    h = out.get("hosts")
+    if h is not None and not (isinstance(h.get("count"), int) and 1 <= h["count"] <= 3 and isinstance(h.get("current"), int) and 0 <= h["current"] < h["count"]):
+        del out["hosts"]
+        out.pop("fn", None)
+    b = out.get("battery")
+    if b is not None and not (isinstance(b.get("pct"), int) and 0 <= b["pct"] <= 100):
+        del out["battery"]
+    return out
+
+
+def read_keys(d):
+    d.resolve([0x0003, 0x0005, 0x0007, 0x1004, 0x1B04, 0x1814, 0x1815, 0x1982, 0x40A3, 0x4531])
+    out = {"name": read_friendly(d) or read_name(d), "fw": read_fw(d)}
+    if d.has(0x1004):
+        out["battery"] = read_battery_keys(d)
+    if d.has(0x1982):
+        out["backlight"] = read_backlight(d)
+    if d.has(0x1815):
+        out["hosts"] = read_hosts_keys(d)
+    elif d.has(0x1814):
+        out["hosts"] = read_hosts_basic(d)
+    if d.has(0x4531):
+        try:
+            out["platform"] = read_platform(d)
+        except (Fail, IndexError):
+            pass   # no usable OS mode on this firmware: the page shows the read-only note
+    if d.has(0x40A3) and "hosts" in out:
+        out["fn"] = read_fn_invert(d, out["hosts"]["current"])
+    if d.has(0x1B04):
+        out["controls"] = read_controls(d)
+        out["remap_rules"] = remap_rules("keys")
+    return sane(out)
+
+
+# ---------------------------------------------------------------- backups
+def backup_path(slug):
+    return os.path.join(STATE_DIR, slug + "-backup.json")
+
+
+def ensure_backup(d, kind, state):
+    """Save everything readable before the first real write; never overwrite an existing file."""
+    path = backup_path(d.spec["slug"])
+    if os.path.exists(path):
+        return False
+    os.makedirs(STATE_DIR, exist_ok=True)
+    doc = {"device": d.spec["slug"], "saved": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "state": state}
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f, indent=1)
+    return True
+
+
+# ---------------------------------------------------------------- writers
+def parse_bool(s):
+    if s in ("on", "1", "true", "yes"):
+        return True
+    if s in ("off", "0", "false", "no"):
+        return False
+    raise Fail("expected on or off")
+
+
+def parse_int(s, lo, hi, what):
+    try:
+        v = int(s)
+    except (TypeError, ValueError):
+        raise Fail("%s must be a number" % what)
+    if v < lo or v > hi:
+        raise Fail("%s must be %d-%d" % (what, lo, hi))
+    return v
+
+
+MIN_INTERVAL = 0.3   # s between two writes of one feature on one device (a burst of focus changes writes once)
+
+
+def _confirm_cfg(fid, fn, params):
+    """(read fn, read params, matches(reply)) for a whitelisted write, or None."""
+    if (fid, fn) == (0x2201, 3):
+        return 2, b"\x00", lambda r: bytes(r[1:3]) == bytes(params[1:3])
+    if (fid, fn) == (0x2110, 1):
+        return 0, b"", lambda r: bytes(r[0:2]) == bytes(params[0:2])
+    if (fid, fn) == (0x2121, 2):
+        return 1, b"", lambda r: r[0] == params[0]
+    if (fid, fn) == (0x2150, 2):
+        return 1, b"", lambda r: bytes(r[0:2]) == bytes(params[0:2])
+    if (fid, fn) == (0x1982, 1):
+        def same(r):
+            en, opt, _sup, _eff, lvl, dho, dhi, dpow = struct.unpack("<BBBHBHHH", bytes(r[:12]))
+            w = struct.unpack("<BBBBHHH", bytes(params[:10]))
+            return (en, opt, lvl, dho, dhi, dpow) == (w[0], w[1], w[3], w[4], w[5], w[6])
+        return 0, b"", same
+    if (fid, fn) == (0x40A3, 1):
+        return 0, bytes(params[:1]), lambda r: r[1] == params[1]
+    if (fid, fn) == (0x4531, 3):
+        return 2, bytes(params[:1]), lambda r: r[2] == params[1]
+    return None
+
+
+class WriteGuard:
+    """Last-applied record per device+feature, kept in a small state file for one-shot runs.
+    A write is skipped only when its value equals the record AND a cheap read says the device holds it.
+    Two writes of one feature closer than MIN_INTERVAL are spaced out, never dropped."""
+    def __init__(self, path, slug, clock=time.time, sleep=time.sleep, interval=MIN_INTERVAL):
+        self.path, self.slug, self.clock, self.sleep, self.interval = path, slug, clock, sleep, interval
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+            self.rec = doc.get(slug, {}) if isinstance(doc, dict) else {}
+        except (OSError, ValueError):
+            self.rec = {}
+        if not isinstance(self.rec, dict):
+            self.rec = {}
+
+    @staticmethod
+    def key(fid, fn):
+        return "%04X:%d" % (fid, fn)
+
+    def same_as_record(self, fid, fn, params):
+        r = self.rec.get(self.key(fid, fn))
+        return isinstance(r, dict) and r.get("p") == hx(params)
+
+    def wait(self, fid, fn):
+        r = self.rec.get(self.key(fid, fn))
+        if isinstance(r, dict) and isinstance(r.get("t"), (int, float)):
+            left = self.interval - (self.clock() - r["t"])
+            if 0 < left <= self.interval:
+                self.sleep(left)
+
+    def note(self, fid, fn, params):
+        self.rec[self.key(fid, fn)] = {"p": hx(params), "t": self.clock()}
+        self.save()
+
+    def save(self):
+        try:
+            try:
+                with open(self.path) as f:
+                    doc = json.load(f)
+                if not isinstance(doc, dict):
+                    doc = {}
+            except (OSError, ValueError):
+                doc = {}
+            doc[self.slug] = self.rec
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass   # the record is only an optimisation
+
+
+class Out:
+    """Collects a write: dry-run prints the packet, a real run sends and reads back."""
+    def __init__(self, d, dry, guard=None):
+        self.d, self.dry, self.guard, self.sent, self.skipped = d, dry, guard, [], []
+
+    def confirmed(self, fid, fn, params):
+        cfg = _confirm_cfg(fid, fn, params)
+        if cfg is None:
+            return False
+        rfn, rpar, matches = cfg
+        try:
+            return bool(matches(self.d.call(fid, rfn, rpar)))
+        except (Fail, IndexError, struct.error):
+            return False
+
+    def write(self, fid, fn, params):
+        if (fid, fn) not in WRITE_OK:
+            raise Fail("blocked: feature 0x%04X fn %d is not allowed" % (fid, fn))
+        line = "%04X fn%d %s" % (fid, fn, hx(params))
+        if self.dry:
+            self.sent.append(line)
+            return
+        g = self.guard
+        if g is not None and g.same_as_record(fid, fn, params) and self.confirmed(fid, fn, params):
+            self.skipped.append(line)
+            return
+        if g is not None:
+            g.wait(fid, fn)
+        self.sent.append(line)
+        self.d.call(fid, fn, params, write=True)
+        if g is not None:
+            g.note(fid, fn, params)
+
+
+def master_set(d, o, st, args):
+    what = args[0] if args else ""
+    if what == "dpi":
+        dpi = st["dpi"]
+        v = parse_int(args[1] if len(args) > 1 else None, dpi["min"], dpi["max"], "dpi")
+        if (v - dpi["min"]) % dpi["step"]:
+            raise Fail("dpi must step by %d from %d" % (dpi["step"], dpi["min"]))
+        o.write(0x2201, 3, bytes([0, v >> 8, v & 0xFF]))
+        return ["dpi"]
+    if what == "smartshift":
+        mode = args[1] if len(args) > 1 else ""
+        if mode not in ("ratchet", "free"):
+            raise Fail("smartshift mode must be ratchet or free")
+        cur = st["smartshift"]
+        thr = parse_int(args[2], 1, 50, "threshold") if len(args) > 2 else (cur["threshold"] if cur["threshold"] in range(1, 51) else 10)
+        o.write(0x2110, 1, bytes([1 if mode == "free" else 2, thr, 0]))
+        return ["smartshift"]
+    if what in ("hires", "wheel-invert"):
+        on = parse_bool(args[1] if len(args) > 1 else "")
+        bit = 2 if what == "hires" else 4
+        raw = st["wheel"]["raw"]
+        o.write(0x2121, 2, bytes([(raw | bit) if on else (raw & ~bit & 0xFF)]))
+        return ["wheel"]
+    if what == "thumb-invert":
+        on = parse_bool(args[1] if len(args) > 1 else "")
+        o.write(0x2150, 2, bytes([st["thumb"]["raw"][0], 1 if on else 0]))
+        return ["thumb"]
+    raise Fail("unknown setting: %s" % what)
+
+
+def backlight_payload(bl, enabled=None, mode_raw=None, level=None, stay=None):
+    opt = bl["options"]
+    if mode_raw is not None:
+        opt = (opt & ~0x18 & 0xFF) | (mode_raw << 3)
+    en = bl["enabled"] if enabled is None else enabled
+    lv = bl["level"] if level is None else level
+    # durations are in 5 s steps (1 = 5 s); "stay" sets hands-out and hands-in, powered stays as it was
+    dho = bl["dho"] if stay is None else stay
+    dhi = bl["dhi"] if stay is None else stay
+    return struct.pack("<BBBBHHH", 1 if en else 0, opt, 0xFF, lv, dho, dhi, bl["dpow"])
+
+
+def keys_set(d, o, st, args):
+    what = args[0] if args else ""
+    if what == "backlight-level":
+        bl = st["backlight"]
+        if bl["mode"] != "manual":
+            raise Fail("backlight level applies in manual mode only")
+        v = parse_int(args[1] if len(args) > 1 else None, 0, bl["levels"] - 1, "level")
+        o.write(0x1982, 1, backlight_payload(bl, level=v))
+        return ["backlight"]
+    if what == "backlight-mode":
+        m = args[1] if len(args) > 1 else ""
+        if m not in ("auto", "manual"):
+            raise Fail("mode must be auto or manual")
+        bl = st["backlight"]
+        # auto mode reports level 0: manual comes back at the level the caller remembers, not at 0
+        lv = parse_int(args[2], 0, bl["levels"] - 1, "level") if m == "manual" and len(args) > 2 else None
+        o.write(0x1982, 1, backlight_payload(bl, mode_raw=1 if m == "auto" else 3, level=lv))
+        return ["backlight"]
+    if what == "backlight-timeout":
+        sec = parse_int(args[1] if len(args) > 1 else None, 5, 600, "seconds")
+        o.write(0x1982, 1, backlight_payload(st["backlight"], stay=(sec + 4) // 5))
+        return ["backlight"]
+    if what == "fn-invert":
+        on = parse_bool(args[1] if len(args) > 1 else "")
+        o.write(0x40A3, 1, bytes([st["hosts"]["current"], 1 if on else 0]))
+        return ["fn"]
+    if what == "os":
+        want = args[1] if len(args) > 1 else ""
+        if want not in ("mac", "windows", "linux"):
+            raise Fail("os must be mac or windows")
+        want = "windows" if want == "linux" else want
+        pl = st.get("platform")
+        idx = next((k for k, v in (pl or {}).get("map", {}).items() if v == want), None)
+        if idx is None:
+            raise Fail("this keyboard has no %s OS mode" % want)
+        o.write(0x4531, 3, bytes([pl.get("host", 0xFF), idx]))
+        return ["platform"]
+    raise Fail("unknown setting: %s" % what)
+
+
+PRE = {"dpi": (0x2201, "dpi", read_dpi), "smartshift": (0x2110, "smartshift", read_smartshift),
+       "hires": (0x2121, "wheel", read_wheel), "wheel-invert": (0x2121, "wheel", read_wheel),
+       "thumb-invert": (0x2150, "thumb", read_thumb), "backlight-level": (0x1982, "backlight", read_backlight),
+       "backlight-mode": (0x1982, "backlight", read_backlight),
+       "backlight-timeout": (0x1982, "backlight", read_backlight)}
+
+
+def pre_read(d, kind, what):
+    """Only the state one setter needs."""
+    w = what[0] if what else ""
+    if w == "fn-invert":
+        d.resolve([0x1814, 0x40A3])
+        return {"hosts": read_hosts_basic(d)}
+    if w == "os":
+        d.resolve([0x4531, 0x1814])
+        if not d.has(0x4531):
+            raise Fail("this keyboard has no OS mode (feature 0x4531)")
+        return {"platform": read_platform(d)}
+    if w not in PRE:
+        return read_master(d) if kind == "master" else read_keys(d)
+    fid, key, fn = PRE[w]
+    d.resolve([fid])
+    return {key: fn(d)}
+
+
+def regroup(d, kind, groups, st):
+    """Re-read only the groups a write touched."""
+    fns = {"dpi": read_dpi, "smartshift": read_smartshift, "wheel": read_wheel, "thumb": read_thumb,
+           "backlight": read_backlight}
+    out = {}
+    for g in groups:
+        if g == "platform":
+            out["platform"] = read_platform(d)
+        elif g == "fn":
+            out["fn"] = read_fn_invert(d, st["hosts"]["current"])
+        else:
+            out[g] = fns[g](d)
+    return out
+
+
+def verify(what, args, got):
+    """Read-back must show what was asked for."""
+    a = args[1:] if len(args) > 1 else []
+    ok = True
+    if what == "dpi":
+        ok = got["dpi"]["cur"] == int(a[0])
+    elif what == "smartshift":
+        ok = got["smartshift"]["mode"] == a[0] and (len(a) < 2 or got["smartshift"]["threshold"] == int(a[1]))
+    elif what == "hires":
+        ok = got["wheel"]["hires"] == parse_bool(a[0])
+    elif what == "wheel-invert":
+        ok = got["wheel"]["invert"] == parse_bool(a[0])
+    elif what == "thumb-invert":
+        ok = got["thumb"]["invert"] == parse_bool(a[0])
+    elif what == "backlight-level":
+        ok = got["backlight"]["level"] == int(a[0])
+    elif what == "backlight-mode":
+        ok = got["backlight"]["mode"] == a[0]
+    elif what == "backlight-timeout":
+        u = (int(a[0]) + 4) // 5
+        ok = got["backlight"]["dho"] == u and got["backlight"]["dhi"] == u
+    elif what == "os":
+        ok = got["platform"]["os"] == ("windows" if a[0] == "linux" else a[0])
+    elif what == "fn-invert":
+        ok = got["fn"]["on"] == parse_bool(a[0])
+    return ok
+
+
+def do_restore(d, kind, o, st):
+    path = backup_path(d.spec["slug"])
+    try:
+        with open(path) as f:
+            old = json.load(f)["state"]
+    except (OSError, ValueError):
+        raise Fail("no backup at " + path)
+    groups = []
+    if kind == "master":
+        if old["dpi"]["cur"] != st["dpi"]["cur"]:
+            o.write(0x2201, 3, bytes([0, old["dpi"]["cur"] >> 8, old["dpi"]["cur"] & 0xFF]))
+            groups.append("dpi")
+        s0, s1 = old["smartshift"], st["smartshift"]
+        if (s0["mode_raw"], s0["threshold"]) != (s1["mode_raw"], s1["threshold"]):
+            o.write(0x2110, 1, bytes([s0["mode_raw"], s0["threshold"], 0]))
+            groups.append("smartshift")
+        if old["wheel"]["raw"] != st["wheel"]["raw"]:
+            o.write(0x2121, 2, bytes([old["wheel"]["raw"]]))
+            groups.append("wheel")
+        if old["thumb"]["raw"] != st["thumb"]["raw"]:
+            o.write(0x2150, 2, bytes(old["thumb"]["raw"]))
+            groups.append("thumb")
+    else:
+        b0, b1 = old["backlight"], st["backlight"]
+        if (b0["enabled"], b0["options"], b0["level"], b0["dho"], b0["dhi"], b0["dpow"]) != \
+           (b1["enabled"], b1["options"], b1["level"], b1["dho"], b1["dhi"], b1["dpow"]):
+            o.write(0x1982, 1, struct.pack("<BBBBHHH", 1 if b0["enabled"] else 0, b0["options"], 0xFF, b0["level"], b0["dho"], b0["dhi"], b0["dpow"]))
+            groups.append("backlight")
+        if "fn" in old and old["fn"]["on"] != st["fn"]["on"]:
+            o.write(0x40A3, 1, bytes([st["hosts"]["current"], 1 if old["fn"]["on"] else 0]))
+            groups.append("fn")
+    return groups, old
+
+
+def run(kind, args):
+    spec = DEVICES[kind]
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    if not args:
+        raise Fail("missing command")
+    cmd = args[0]
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(os.path.join(STATE_DIR, "logi.lock"), "w")
+    # wait up to 12 s for another run (the other page or the app watcher) instead of failing at once
+    deadline = time.monotonic() + 12
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise Fail("another logi-ctl is running")
+            time.sleep(0.15)
+    d = Dev(spec)
+    try:
+        reader = read_master if kind == "master" else read_keys
+        res = {"ok": True, "device": spec["slug"], "path": d.path}
+        if cmd == "read":
+            res.update(reader(d))
+            return res
+        if cmd == "battery":
+            # light read for the connect bubble: only the battery feature (the kernel gives the MX Master a level, no %)
+            if kind == "master":
+                d.resolve([0x0003, 0x0005, 0x1000])
+                res["battery"] = read_battery_master(d)
+            else:
+                d.resolve([0x0003, 0x0005, 0x1004])
+                res["battery"] = read_battery_keys(d)
+            return res
+        if cmd == "remap":
+            res.update(do_remap(d, args[1:], dry, kind))
+            if not dry:
+                res["controls"] = read_controls(d)
+                res["remap_rules"] = remap_rules(kind)
+            return res
+        # a write reads only what it needs (the full read, with the key list, took ~4 s);
+        # the first real write still reads everything once, for the backup
+        st = reader(d) if (cmd == "restore" or (not dry and not os.path.exists(backup_path(d.spec["slug"])))) else pre_read(d, kind, args[1:2])
+        o = Out(d, dry, WriteGuard(os.path.join(STATE_DIR, "logi-applied.json"), spec["slug"]))
+        if cmd not in ("set", "restore"):
+            raise Fail("unknown command: " + cmd)
+        if not dry and cmd == "set":
+            res["backup_created"] = ensure_backup(d, kind, st)
+        if cmd == "set":
+            sub = args[1:]
+            what = sub[0] if sub else ""
+            groups = master_set(d, o, st, sub) if kind == "master" else keys_set(d, o, st, sub)
+        else:
+            what, sub = "restore", None
+            groups, _old = do_restore(d, kind, o, st)
+        if dry:
+            res.update({"dry_run": True, "set": what, "would_send": o.sent})
+            return res
+        got = regroup(d, kind, groups, st)
+        res.update(got)
+        res["set"] = what
+        res["sent"] = o.sent
+        if o.skipped:
+            res["skipped"] = o.skipped
+        if sub is not None and not verify(what, sub, got):
+            res["ok"] = False
+            res["error"] = "read-back differs from the requested value"
+        return res
+    finally:
+        d.close()
+
+
+# ---------------------------------------------------------------- per-app rules (no HID here)
+APPS_FILE = os.path.join(STATE_DIR, "apps.json")
+APPS_STATUS = os.path.join(STATE_DIR, "appwatch-status.json")
+APPS_UNIT = "rigset-appwatch"
+APPS_DEVS = ("mx-master", "mx-keys")
+RULE_KEYS = {
+    "mx-master": ("dpi", "smartshift", "hires", "scroll_invert", "thumb_invert"),
+    "mx-keys": ("backlight", "fn_invert"),
+}
+
+
+def _int(v, lo, hi):
+    if isinstance(v, bool):
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if lo <= n <= hi else None
+
+
+def clean_rule(dev, r):
+    """Keep only what appwatch understands, with the types it expects."""
+    if not isinstance(r, dict) or not isinstance(r.get("match"), str) or not r["match"].strip():
+        raise Fail("a rule needs a match")
+    out = {"match": r["match"][:200], "name": str(r.get("name") or r["match"])[:60],
+           "by": "title" if r.get("by") == "title" else "class", "enabled": r.get("enabled") is not False}
+    ic = r.get("icon")
+    if isinstance(ic, str) and ic.startswith("/") and len(ic) < 300:
+        out["icon"] = ic
+    if dev == "mx-master":
+        v = _int(r.get("dpi"), 100, 25600)
+        if v is not None:
+            out["dpi"] = v
+        ss = r.get("smartshift")
+        if isinstance(ss, dict):
+            g = {}
+            if ss.get("mode") in ("ratchet", "free"):
+                g["mode"] = ss["mode"]
+            t = _int(ss.get("threshold"), 1, 50)
+            if t is not None:
+                g["threshold"] = t
+            if g:
+                out["smartshift"] = g
+        for k in ("hires", "scroll_invert", "thumb_invert"):
+            if isinstance(r.get(k), bool):
+                out[k] = r[k]
+    else:
+        bl = r.get("backlight")
+        if isinstance(bl, dict):
+            g = {}
+            if bl.get("mode") in ("auto", "manual"):
+                g["mode"] = bl["mode"]
+            lv = _int(bl.get("level"), 0, 15)
+            if lv is not None and g.get("mode") != "auto":
+                g["level"] = lv
+            if g:
+                out["backlight"] = g
+        if isinstance(r.get("fn_invert"), bool):
+            out["fn_invert"] = r["fn_invert"]
+    try:
+        import re
+        re.compile(out["match"])
+    except Exception:
+        raise Fail("match is not a valid regex")
+    return out
+
+
+def apps_load():
+    try:
+        with open(APPS_FILE) as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def apps_save(doc):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = APPS_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f, indent=1)
+    os.replace(tmp, APPS_FILE)
+
+
+def _sh(cmd, timeout=8):
+    import subprocess
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def apps_running():
+    return _sh(["systemctl", "--user", "is-active", "--quiet", APPS_UNIT], 5)[0] == 0
+
+
+def apps_status(run_now=None):
+    st = None
+    try:
+        with open(APPS_STATUS) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if run_now is None:
+        run_now = apps_running()
+    if st and not run_now:
+        st["running"] = False
+    return {"ok": True, "running": run_now, "unit": APPS_UNIT, "rules": apps_load(), "status": st, "file": APPS_FILE}
+
+
+def _hypr_socket2():
+    import glob
+    import socket
+    rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    paths = [os.path.join(rt, "hypr", sig, ".socket2.sock")] if sig else sorted(
+        glob.glob(os.path.join(rt, "hypr", "*", ".socket2.sock")), key=os.path.getmtime)
+    for p in paths[-1:]:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(p)
+            s.setblocking(False)
+            return s
+        except OSError:
+            pass
+    return None
+
+
+APPS_UNIT_POLL_S = 15  # window events and file changes wake the loop sooner; this only catches a unit started or stopped outside Rigset
+
+
+def apps_watch():
+    """Long-running: one JSON line (the `apps status` answer) now and each time it changes; read-only.
+    Wakes on Hyprland window events and on a change of the rules / status files; the unit is asked every APPS_UNIT_POLL_S.
+    While the unit is off the line also carries "fallback": the focused window (class, title)."""
+    sock = _hypr_socket2()
+    parent = os.getppid()
+    last = None
+    run_now = apps_running()
+    ran_at = time.monotonic()
+    fallback = None
+    want_win = True
+    while True:
+        if os.getppid() != parent:
+            return 0  # orphan: the shell that started this watch is gone
+        if time.monotonic() - ran_at >= APPS_UNIT_POLL_S:
+            was = run_now
+            run_now, ran_at = apps_running(), time.monotonic()
+            if was and not run_now:
+                want_win = True  # the unit just went off: read the focused window now
+        if want_win and not run_now:
+            rc, txt = _sh(["hyprctl", "-j", "activewindow"], 3)
+            try:
+                w = json.loads(txt) if rc == 0 else {}
+            except ValueError:
+                w = {}
+            fallback = {"class": str(w.get("class", "")), "title": str(w.get("title", ""))} if w.get("class") else None
+        want_win = False
+        r = apps_status(run_now)
+        r["fallback"] = None if run_now else fallback
+        line = json.dumps(r, sort_keys=True)
+        if line != last:
+            last = line
+            common.out(r)
+        # sleep until a window event, else 1 s (the files and the unit are re-read each round)
+        if sock is not None:
+            import select
+            try:
+                rd, _, _ = select.select([sock], [], [], 1.0)
+                if rd:
+                    data = sock.recv(65536)
+                    if not data:
+                        sock = None
+                    elif b"activewindow>>" in data:
+                        want_win = True
+            except OSError:
+                sock = None
+        else:
+            time.sleep(1.0)
+            want_win = True
+
+
+def apps_main(args):
+    sub = args[0] if args else "status"
+    dry = "--dry-run" in args
+    rest = [a for a in args[1:] if a != "--dry-run"]
+    if sub in ("status", "show"):
+        return apps_status()
+    if sub == "on":
+        if apps_running():
+            return {"ok": True, "running": True, "note": "already running"}
+        tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "rigset-appwatch")
+        cmd = ["systemd-run", "--user", "--unit=" + APPS_UNIT, "--collect", "--quiet",
+               "--description=Rigset per-app settings for MX devices", "--property=KillMode=mixed"]      # SIGTERM to the watcher only: its bounded restore may need a helper still running
+        for k in ("HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "XDG_STATE_HOME"):
+            if os.environ.get(k):
+                cmd.append("--setenv=%s=%s" % (k, os.environ[k]))
+        cmd += ["--", "python3", "-I", tool] + (["--dry-run"] if dry else [])
+        rc, out = _sh(cmd, 15)
+        if rc != 0:
+            raise Fail("could not start the unit: " + out[:200])
+        return {"ok": True, "running": True, "dry_run": dry}
+    if sub == "off":
+        rc, out = _sh(["systemctl", "--user", "stop", APPS_UNIT], 15)
+        if rc != 0 and apps_running():
+            raise Fail("could not stop the unit: " + out[:200])
+        return {"ok": True, "running": False}
+    if sub in ("set-rules", "set-default"):
+        if len(rest) < 2 or rest[0] not in APPS_DEVS:
+            raise Fail("usage: apps %s mx-master|mx-keys JSON" % sub)
+        dev = rest[0]
+        try:
+            data = json.loads(rest[1])
+        except ValueError:
+            raise Fail("not JSON")
+        import fcntl
+        os.makedirs(STATE_DIR, exist_ok=True)
+        lk = os.open(os.path.join(STATE_DIR, "apps.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lk, fcntl.LOCK_EX)      # the same lock games-set takes: a concurrent edit of the other section is not lost
+        doc = apps_load()
+        if sub == "set-rules":
+            if not isinstance(data, list) or len(data) > 64:
+                raise Fail("rules must be a list of at most 64")
+            doc[dev] = [clean_rule(dev, r) for r in data]
+        else:
+            if not isinstance(data, dict):
+                raise Fail("default must be an object")
+            d = doc.get("default") if isinstance(doc.get("default"), dict) else {}
+            keep = {}
+            for k in RULE_KEYS[dev]:
+                if k in data:
+                    keep[k] = data[k]
+            probe = clean_rule(dev, dict(keep, match="x"))
+            d[dev] = {k: probe[k] for k in RULE_KEYS[dev] if k in probe}
+            doc["default"] = d
+        if not dry:
+            apps_save(doc)
+        os.close(lk)
+        return {"ok": True, "rules": doc, "dry_run": dry}
+    raise Fail("usage: logi-ctl apps status|watch|on|off|set-rules DEV JSON|set-default DEV JSON [--dry-run]")
+
+
+def dispatch(argv):
+    """One request, same answer as the CLI. Raises Fail / OSError like main() catches."""
+    if argv[:2] == ["apps", "watch"]:
+        raise Fail("not allowed in serve: apps watch")
+    if argv and argv[0] == "apps":
+        return apps_main(argv[1:])
+    if len(argv) < 2 or argv[0] not in DEVICES:
+        raise Fail("usage: logi-ctl master|keys read|set ...|restore [--dry-run]")
+    return run(argv[0], argv[1:])
+
+
+def main():
+    argv = sys.argv[1:]
+    try:
+        if argv[:2] == ["apps", "watch"]:
+            apps_watch()
+            sys.exit(0)
+        if argv == ["serve"]:
+            def one(a):
+                try:
+                    return dispatch(a)
+                except Fail as e:
+                    return fail_obj(e)
+                except OSError as e:
+                    return {"ok": False, "error": "io: %s" % e}
+            common.serve(one)
+            sys.exit(0)
+        if argv and argv[0] == "apps":
+            common.out(apps_main(argv[1:]))
+            sys.exit(0)
+        r = dispatch(argv)
+        common.out(r)
+        sys.exit(0 if r.get("ok") else 1)
+    except Fail as e:
+        common.out(fail_obj(e))
+        sys.exit(1)
+    except OSError as e:
+        common.out({"ok": False, "error": "io: %s" % e})
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

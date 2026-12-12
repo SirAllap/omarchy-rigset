@@ -1,0 +1,25 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: input
+    id: device
+    attributes: {label: Device (vendor and model), placeholder: "Acme Mouse One"}
+    validations: {required: true}
+  - type: input
+    id: usbid
+    attributes: {label: USB ID (lsusb), placeholder: "1234:abcd"}
+  - type: input
+    id: omarchy
+    attributes: {label: Omarchy version}
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes: {label: What happened and what you expected}
+    validations: {required: true}
+  - type: textarea
+    id: output
+    attributes:
+      label: Helper output
+      description: Remove serial numbers and Bluetooth addresses first.
+      render: shell

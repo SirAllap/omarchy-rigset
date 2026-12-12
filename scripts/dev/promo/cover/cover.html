@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><title>Rigset cover</title>
+<!-- The cover of the README and of the plugin store. panel.png = the real panel with a game in front; game.png = the invented game of the film. cover.sh makes preview.png. -->
+<style>
+*{margin:0;box-sizing:border-box}
+html,body{width:2560px;height:1440px;overflow:hidden;background:#07050d;font-family:Inter,"Inter Variable",sans-serif;-webkit-font-smoothing:antialiased}
+.bg{position:absolute;left:-60px;top:-70px;width:2980px;height:1676px;background:url(game.webp) center/100% 100%;filter:saturate(1.12) brightness(1.04)}
+.shade{position:absolute;inset:0;background:linear-gradient(90deg,#07050df2 0,#07050dcc 26%,#07050d55 44%,#0000 58%),linear-gradient(0deg,#07050de6 0,#0000 34%)}
+.scene{position:absolute;inset:0;perspective:2500px;perspective-origin:60% 40%}
+.panel{position:absolute;left:1330px;top:544px;width:1130px;height:805px;border-radius:28px;transform:rotateY(-15deg) rotateX(3deg) rotateZ(1deg);background:url(panel.webp) center/cover;filter:brightness(1.32) saturate(1.15);box-shadow:0 0 0 2px #c9a6ff99,0 0 70px #a56bff77,0 0 240px #7a3cff66,0 50px 130px #000d}
+.panel:after{content:"";position:absolute;inset:0;border-radius:28px;background:linear-gradient(90deg,#08060d 0,#08060d 34%,#0000 41%) 0 60px/100% 100% no-repeat,linear-gradient(112deg,#ffffff1c 0,#ffffff08 26%,#0000 27%)}
+.m{position:absolute;left:1105px;top:140px;width:590px;height:1142px;transform:rotateZ(13deg) rotateY(14deg) rotateX(10deg);--c:#b678ff;--a:url(../../../../assets/art/prox-art.png);--s:url(../../../../assets/sil/prox-sil.png)}
+.m i{position:absolute;inset:0;-webkit-mask:var(--w) center/100% 100% no-repeat}
+.m .f{position:absolute;inset:0}.m .f i{--w:var(--s)}
+.m .drop{filter:blur(50px);opacity:.9;transform:translate(40px,64px)}.m .drop i{background:#000}
+.m .halo{filter:blur(64px);opacity:.85;transform:scale(1.03)}.m .halo i{background:#8e49ff}
+.m .edge{filter:blur(9px);transform:scale(1.008)}.m .edge i{background:#c58bff}
+.m .body{--w:var(--s);background:radial-gradient(90% 46% at 36% 20%,#6b3bb4 0,#2a1650 48%,#100920 100%)}
+.m .rim{--w:var(--s);background:linear-gradient(100deg,#ffffff30,#0000 22%,#0000 76%,#ff9be02e)}
+.m .glow{position:absolute;inset:0;filter:blur(10px) saturate(1.5) brightness(1.3)}
+.m .glow i,.m .line{--w:var(--a);background:linear-gradient(170deg,#f3e6ff,#c48bff 46%,#a05cff)}
+h1{position:absolute;left:128px;top:206px;font-size:300px;line-height:1;font-weight:780;letter-spacing:-.055em;color:#f8f6fd;text-shadow:0 0 90px #a56bff99}
+h2{position:absolute;left:142px;top:552px;font-size:92px;line-height:1.1;font-weight:660;letter-spacing:-.034em;color:#d9c2ff}
+.k{position:absolute;left:144px;top:146px;font-size:34px;font-weight:620;letter-spacing:.16em;color:#c9a6ff}
+.n{position:absolute;left:142px;bottom:150px;display:flex;align-items:center;gap:34px;padding:34px 44px 34px 36px;border-radius:34px;background:#120c20d9;box-shadow:0 0 0 2px #c9a6ff55,0 0 80px #7a3cff44}
+.n svg{width:96px;height:96px;flex:none;filter:drop-shadow(0 0 14px #a56bff)}
+.n b{display:block;font-size:50px;font-weight:680;letter-spacing:-.02em;color:#f8f6fd}.n span{display:block;margin-top:8px;font-size:38px;font-weight:500;letter-spacing:-.01em;color:#c3b5dd}
+</style>
+<body><div class="bg"></div><div class="shade"></div>
+<div class="scene"><div class="panel"></div></div>
+<div class="scene"><div class="m"><div class="f drop"><i></i></div><div class="f halo"><i></i></div><div class="f edge"><i></i></div><i class="body"></i><i class="rim"></i><div class="glow"><i></i></div><i class="line"></i></div></div>
+<div class="k">OMARCHY PLUGIN</div><h1>Rigset</h1><h2>Open a game.<br>Your mouse is ready.</h2>
+<div class="n"><svg viewBox="0 0 24 24" fill="none" stroke="#e9d8ff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg><div><b>New device? Rigset spots it.</b><span>Then helps you wire it in.</span></div></div>

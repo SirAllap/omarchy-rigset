@@ -1,0 +1,6 @@
+{
+ "_todo": "TODO(requirements): copy to helpers/<id>.requirements.json. Keep only what this device really needs on the host; [] means nothing. Prefer a uaccess udev rule over a group (a group needs a new login). level: required = the device does not work without it; optional = a feature gets worse, say which in `degrades`. A udev fragment goes in helpers/udev/. Format: docs/requirements.md",
+ "device": "todo-device",
+ "name": "TODO device name",
+ "requirements": []
+}

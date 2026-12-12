@@ -1,0 +1,2 @@
+# Rigset: let the logged-in user talk to the Keychron Q3 (raw HID: keymap, layers, lighting), no group change needed.
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0003:3434:0121.*|0003:3434:0123.*", TAG+="uaccess"

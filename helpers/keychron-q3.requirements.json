@@ -1,0 +1,61 @@
+{
+ "device": "keychron-q3",
+ "name": "Keychron Q3",
+ "requirements": [
+  {
+   "id": "udev-keychron-q3",
+   "what": {
+    "en": "Permission to talk to the keyboard",
+    "es": "Permiso para hablar con el teclado"
+   },
+   "check": [
+    "@hidraw-writable",
+    "3434:0121,3434:0123"
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/61-sirallap-rigset-keychron-q3.rules",
+      "source": "udev/61-sirallap-rigset-keychron-q3.rules"
+     }
+    ],
+    "trigger": [
+     "hidraw"
+    ]
+   },
+   "undo": "log",
+   "level": "required"
+  },
+  {
+   "id": "udev-uinput",
+   "what": {
+    "en": "Permission to create virtual keys",
+    "es": "Permiso para crear teclas virtuales"
+   },
+   "check": [
+    "@writable",
+    "/dev/uinput"
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/60-sirallap-uinput.rules",
+      "source": "udev/60-sirallap-uinput.rules"
+     }
+    ],
+    "trigger": [
+     "misc"
+    ]
+   },
+   "undo": "log",
+   "level": "optional",
+   "shared_key": "udev:uinput",
+   "degrades": {
+    "en": "button and key remap is off",
+    "es": "el remapeo de botones y teclas queda desactivado"
+   }
+  }
+ ]
+}

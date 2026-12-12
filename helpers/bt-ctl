@@ -1,0 +1,426 @@
+#!/usr/bin/env -S python3 -I
+# bt-ctl: what BlueZ and PipeWire say about one Bluetooth headphone, and the codec choice they allow. One json line per command.
+#   status ADDR | codec ADDR ID | swap ADDR ID | ldac ADDR auto|hq|sq|mq | lowlat ADDR on|off
+# Only BlueZ (bluetoothctl, standard GATT Device Information read) and PipeWire (pactl, pw-cli) are used. No vendor command is
+# ever sent. A codec switch checks the card afterwards and puts the old profile back when the new one did not take.
+import json, os, re, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402
+
+out, run = common.out, common.run
+QFILE = os.path.join(common.STATE_DIR, "bt-ctl.json")   # per address: ldac quality last set here, profile before "low latency"
+LABEL = {"sbc": "SBC", "sbc_xq": "SBC-XQ", "aac": "AAC", "ldac": "LDAC", "aptx": "aptX", "aptx_hd": "aptX HD", "aptx_ll": "aptX LL",
+         "aptx_adaptive": "aptX Adaptive", "faststream": "FastStream", "lc3": "LC3"}
+# lowest typical latency first; only a ranking, the number shown is what the sink measures
+LAT_RANK = ["aptx_ll", "lc3", "sbc", "aptx", "faststream", "sbc_xq", "aac", "aptx_hd", "aptx_adaptive", "ldac"]
+# standard 16-bit service UUIDs -> names (read-only listing; unknown ones are left out of the names)
+SERVICE = {"1101": "Serial port", "1108": "Headset", "110b": "Audio sink", "110c": "Remote control target", "110d": "Advanced audio",
+           "110e": "Remote control", "111e": "Hands-free", "1200": "Device ID", "1800": "Generic access", "1801": "Generic attribute",
+           "180a": "Device information", "180f": "Battery"}
+# best sound first; used to pick where a device goes when another one takes its codec
+QUAL_RANK = ["ldac", "aptx_adaptive", "aptx_hd", "aptx", "aac", "lc3", "sbc_xq", "faststream", "sbc", "aptx_ll"]
+LDAC_Q = ("auto", "hq", "sq", "mq")
+LDAC_KEY = "bluez5.a2dp.ldac.quality"
+SETTLE_S = 1.0   # pactl 3 s + settle + restore 2 s: the whole switch must end before the UI gives up (~6 s)
+
+
+def under(addr):
+    return addr.replace(":", "_")
+
+
+def valid(addr):
+    return bool(re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", addr or ""))
+
+
+def state():
+    try:
+        d = json.load(open(QFILE, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(addr, **kv):
+    d = state()
+    d.setdefault(addr.upper(), {}).update(kv)
+    common.ensure_state_dir()
+    tmp = "%s.%d.tmp" % (QFILE, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    os.replace(tmp, QFILE)
+
+
+def pactl_json(what):
+    rc, txt = run(["pactl", "--format=json", "list", what], 8, merge=False)
+    try:
+        return json.loads(txt) if rc == 0 else []
+    except ValueError:
+        return []
+
+
+def codec_of(profile):
+    """a2dp-sink-aac -> aac; a2dp-sink-sbc_xq -> sbc_xq; a2dp-sink alone or a call profile -> ''."""
+    m = re.fullmatch(r"a2dp-sink-(\w+)", profile or "")
+    return m.group(1) if m else ""
+
+
+def codec_of_card_profile(name, p):
+    """Codec id of a card profile. The bare `a2dp-sink` profile is the card's best codec (LDAC on the ATH-M50xBT2): PipeWire names
+    it only in the description ("High Fidelity Playback (A2DP Sink, codec LDAC)"), so look for a known codec label there."""
+    cid = codec_of(name)
+    if cid or name != "a2dp-sink":
+        return cid
+    desc = str((p or {}).get("description") or "").lower()
+    for k in sorted(LABEL, key=lambda k: -len(LABEL[k])):
+        if re.search(r"(?<![\w-])" + re.escape(LABEL[k].lower()) + r"\)?\s*$", desc.strip()) or re.search(r"codec\s+" + re.escape(LABEL[k].lower()) + r"(?![\w-])", desc):
+            return k
+    return ""
+
+
+def read_card(addr, cards=None):
+    """{card, active, profiles: [{id, profile, label}]} of the BlueZ card, None when there is none (not connected)."""
+    for c in (pactl_json("cards") if cards is None else cards):
+        if c.get("name") == "bluez_card." + under(addr.upper()):
+            profs, gone = [], []
+            for name, p in (c.get("profiles") or {}).items():
+                cid = codec_of_card_profile(name, p)
+                if cid and p.get("available", True) is not False and cid not in [x["id"] for x in profs]:
+                    profs.append({"id": cid, "profile": name, "label": LABEL.get(cid, cid.upper())})
+                elif cid and cid not in [x["id"] for x in gone]:
+                    gone.append({"id": cid, "label": LABEL.get(cid, cid.upper())})
+            profs.sort(key=lambda p: (LAT_RANK.index(p["id"]) if p["id"] in LAT_RANK else 99, p["id"]))
+            act = c.get("active_profile") or ""
+            return {"card": c["name"], "active": act, "active_id": codec_of_card_profile(act, (c.get("profiles") or {}).get(act)), "profiles": profs, "unavailable": gone}
+    return None
+
+
+def lowest_latency(profiles):
+    return profiles[0] if profiles else None   # read_card sorts by LAT_RANK
+
+
+def sink_of(addr, sinks=None):
+    pre = "bluez_output." + under(addr.upper())
+    for s in (pactl_json("sinks") if sinks is None else sinks):
+        if str(s.get("name", "")).startswith(pre):
+            return s
+    return None
+
+
+def _us(v):
+    """A latency in microseconds from whatever the tools give: a number, or a dict ({"configured":..,"actual":..}, {"min":..,"max":..}), or a list."""
+    if isinstance(v, bool):
+        return 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, dict):
+        for k in ("configured", "actual", "current", "value", "max", "min"):
+            n = _us(v.get(k))
+            if n > 0:
+                return n
+        return max([_us(x) for x in v.values()] or [0.0])
+    if isinstance(v, (list, tuple)):
+        return max([_us(x) for x in v] or [0.0])
+    return 0.0
+
+
+def latency_ms(sink):
+    """What the sink measures: its configured latency while it plays, else the latency it reports. None when it says 0."""
+    if not sink:
+        return None
+    us = _us(sink.get("configured_latency")) or _us(sink.get("latency"))
+    return round(us / 1000.0) if us > 0 else None
+
+
+def pw_latency_ms(addr, dump=None):
+    """Read-only, from pw-dump: the running bluez sink's graph buffer (node.latency = quantum/rate) plus the delay the stack adds
+    (ProcessLatency: the BlueZ transport delay incl. codec). None when nothing plays or the numbers are missing."""
+    if dump is None:
+        rc, txt = run(["pw-dump"], 8, merge=False)
+        try:
+            dump = json.loads(txt) if rc == 0 else []
+        except ValueError:
+            return None
+    pre = "bluez_output." + under(addr.upper())
+    for o in dump if isinstance(dump, list) else []:
+        inf = o.get("info") or {}
+        pr = inf.get("props") or {}
+        if o.get("type") != "PipeWire:Interface:Node" or not str(pr.get("node.name", "")).startswith(pre) or inf.get("state") != "running":
+            continue
+        ms = 0.0
+        m = re.match(r"(\d+)/(\d+)$", str(pr.get("node.latency") or pr.get("node.rate") or ""))
+        if m and int(m.group(2)):
+            ms += 1000.0 * int(m.group(1)) / int(m.group(2))
+        for pl in (inf.get("params") or {}).get("ProcessLatency") or []:
+            rate = _us(pl.get("rate"))
+            ms += _us(pl.get("ns")) / 1e6 + (1000.0 * _us(pl.get("quantum")) / rate if rate else 0.0)
+        return round(ms) if ms > 0 else None
+    return None
+
+
+def info(addr):
+    """bluetoothctl info: connected, paired, name, battery %, service UUIDs (read-only)."""
+    rc, txt = run(["bluetoothctl", "info", addr], 6)
+    d = {"connected": False, "paired": False, "name": "", "battery": -1, "services": []}
+    if rc != 0:
+        return d
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("Connected:"):
+            d["connected"] = s.endswith("yes")
+        elif s.startswith("Paired:"):
+            d["paired"] = s.endswith("yes")
+        elif s.startswith("Alias:"):
+            d["name"] = s[6:].strip()
+        elif s.startswith("Battery Percentage:"):
+            m = re.search(r"\((\d+)\)", s)
+            d["battery"] = int(m.group(1)) if m else -1
+        elif s.startswith("UUID:"):
+            m = re.search(r"\(([0-9a-f-]{36})\)", s)
+            if m:
+                d["services"].append(m.group(1))
+    return d
+
+
+def service_names(uuids):
+    out_, seen = [], set()
+    for u in uuids:
+        m = re.fullmatch(r"0000([0-9a-f]{4})-0000-1000-8000-00805f9b34fb", u)
+        n = SERVICE.get(m.group(1)) if m else None
+        if n and n not in seen:
+            seen.add(n)
+            out_.append(n)
+    return out_
+
+
+def firmware(addr):
+    """Firmware Revision String (GATT 0x2A26 of the Device Information service), read once: a standard read-only characteristic.
+    '' when the headphones do not expose it."""
+    pre = "/org/bluez/hci0/dev_" + under(addr.upper())
+    rc, txt = run(["busctl", "--system", "tree", "org.bluez", "--list"], 6, merge=False)
+    if rc != 0:
+        return ""
+    for path in txt.split():
+        if path.startswith(pre) and "/char" in path and not "/desc" in path:
+            rc, u = run(["busctl", "--system", "get-property", "org.bluez", path, "org.bluez.GattCharacteristic1", "UUID"], 4, merge=False)
+            if rc == 0 and "00002a26" in u:
+                rc, v = run(["busctl", "--system", "call", "org.bluez", path, "org.bluez.GattCharacteristic1", "ReadValue", "a{sv}", "0"], 6, merge=False)
+                m = re.match(r"ay (\d+)((?: \d+)*)", v.strip()) if rc == 0 else None
+                if m:
+                    return bytes(int(x) for x in m.group(2).split()).decode("ascii", "replace").strip("\0 ")
+    return ""
+
+
+def pw_device_id(addr):
+    rc, txt = run(["pw-dump"], 8, merge=False)
+    try:
+        for o in json.loads(txt) if rc == 0 else []:
+            pr = (o.get("info") or {}).get("props") or {}
+            if o.get("type") == "PipeWire:Interface:Device" and str(pr.get("api.bluez5.address", "")).upper() == addr.upper():
+                return o["id"]
+    except ValueError:
+        pass
+    return None
+
+
+def status(addr):
+    bi = info(addr)
+    card = read_card(addr)
+    sink = sink_of(addr)
+    st = state().get(addr.upper(), {})
+    active = (card.get("active_id") or "") if card else ""
+    if not active and sink:
+        active = str((sink.get("properties") or {}).get("api.bluez5.codec") or "").replace("-", "_").lower()
+    profs = list(card["profiles"]) if card else []
+    if active and card and active not in [p["id"] for p in profs]:   # the live codec (LDAC set by the sink) is not a card profile: still list it
+        profs.append({"id": active, "profile": "", "label": LABEL.get(active, active.upper())})
+        profs.sort(key=lambda p: (LAT_RANK.index(p["id"]) if p["id"] in LAT_RANK else 99, p["id"]))
+    low = lowest_latency(profs)
+    hold = holders(addr)
+    devs = holder_devs(addr)
+    fw = st.get("fw") or ""
+    if not fw and bi["connected"] and not st.get("fw_tried"):   # read once: a headphone that has no such characteristic is not asked again at every poll
+        fw = firmware(addr)
+        remember(addr, **({"fw": fw} if fw else {"fw_tried": True}))
+    return {"ok": True, "address": addr.upper(), "connected": bi["connected"], "name": bi["name"], "battery": bi["battery"],
+            "card": card["card"] if card else "", "active": active, "active_label": LABEL.get(active, active.upper()),
+            "codecs": [dict(p, active=p["id"] == active, holder="" if p["id"] == active else hold.get(p["id"], ""),
+                            **held_extra(devs.get(p["id"]) if p["id"] != active else None, p["id"])) for p in profs],
+            "ldac": {"offered": any(p["id"] == "ldac" for p in profs), "quality": st.get("ldac", "auto"), "options": list(LDAC_Q), "readback": False},
+            "lowlat": {"target": low["id"] if low else "", "on": bool(low) and active == low["id"] and len(profs) > 1, "restore": st.get("before_lowlat", "")},
+            "latency_ms": pw_latency_ms(addr) or latency_ms(sink), "hosts": None, "services": bi["services"], "service_names": service_names(bi["services"]), "firmware": fw}
+
+
+def holder_devs(addr, sinks=None):
+    """{codec id: {name, address}} of the codecs ANOTHER Bluetooth sink already runs (BlueZ gives a codec endpoint to one device at a time)."""
+    pre = "bluez_output." + under(addr.upper())
+    out_ = {}
+    for s in (pactl_json("sinks") if sinks is None else sinks):
+        p = s.get("properties") or {}
+        cid = str(p.get("api.bluez5.codec") or "").replace("-", "_").lower()
+        nm = str(s.get("name", ""))
+        if cid and nm.startswith("bluez_output.") and not nm.startswith(pre):
+            m = re.match(r"bluez_output\.((?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2})", nm)
+            out_.setdefault(cid, {"name": str(p.get("device.description") or p.get("device.alias") or nm), "address": m.group(1).replace("_", ":").upper() if m else ""})
+    return out_
+
+
+def holders(addr, sinks=None):
+    """{codec id: name} of the codecs ANOTHER Bluetooth sink already runs."""
+    return {k: v["name"] for k, v in holder_devs(addr, sinks).items()}
+
+
+def best_free(other, avoid, cards=None, sinks=None):
+    """The best codec (card profile dict) device `other` can use that nobody else holds and that is not `avoid`; None when there is none."""
+    card = read_card(other, cards)
+    if not card:
+        return None
+    busy = set(holders(other, sinks)) | {avoid}
+    free = [p for p in card["profiles"] if p["id"] not in busy]
+    free.sort(key=lambda p: (QUAL_RANK.index(p["id"]) if p["id"] in QUAL_RANK else 99, p["id"]))
+    return free[0] if free else None
+
+
+def held_extra(dev, cid):
+    """Extra fields of a codec that another device holds: who (address) and where that device would go (its best free codec label)."""
+    if not dev or not dev.get("address"):
+        return {}
+    b = best_free(dev["address"], cid)
+    return {"holder_addr": dev["address"], "holder_best": b["label"] if b else ""}
+
+
+def holder_of(addr, cid):
+    """Name of ANOTHER Bluetooth sink that already runs codec cid, else ''."""
+    return holders(addr).get(cid, "")
+
+
+def switch(addr, profile, was):
+    """pactl set-card-profile, then wait for the card to show it. Back to `was` when it did not take. (ok, error)."""
+    card = "bluez_card." + under(addr.upper())
+    rc, txt = run(["pactl", "set-card-profile", card, profile], 3)
+    if rc == 0:
+        end = time.time() + SETTLE_S
+        while time.time() < end:
+            c = read_card(addr)
+            if c and c["active"] == profile and sink_of(addr):
+                return True, ""
+            time.sleep(0.3)
+        txt = "the headphones did not switch to " + profile
+    if was and was != profile:
+        run(["pactl", "set-card-profile", card, was], 2)
+    cid = codec_of(profile) or (next((p["id"] for p in (read_card(addr) or {}).get("profiles", []) if p["profile"] == profile), ""))
+    who = holder_of(addr, cid) if cid else ""
+    if who:
+        return False, ("%s is in use by %s: disconnect it or pick another codec" % (LABEL.get(cid, cid.upper()), who))[:200]
+    return False, ("could not switch codec: " + txt.strip())[:200]
+
+
+def set_codec(addr, cid):
+    card = read_card(addr)
+    if not card:
+        return out({"ok": False, "error": "headphones not connected"})
+    pick = next((p for p in card["profiles"] if p["id"] == cid), None)
+    if not pick:
+        return out({"ok": False, "error": "codec not offered by this headphone: " + cid})
+    ok, err = switch(addr, pick["profile"], card["active"])
+    if not ok:
+        d = {"ok": False, "error": err}   # no status() here: it reads GATT and would keep the UI waiting
+        if " is in use by " in err:   # the UI words this one itself (translated): the codec label and the device that holds it
+            d.update(codec=err.split(" is in use by ", 1)[0], holder=err.split(" is in use by ", 1)[1].split(": ", 1)[0])
+        return out(d)
+    return out(status(addr))
+
+
+def swap_codec(addr, cid):
+    """Take codec cid from the device that holds it: that device first goes to its best free codec, then this one takes cid.
+    When this one fails, the other goes back to cid. One json line, like codec."""
+    card = read_card(addr)
+    if not card:
+        return out({"ok": False, "error": "headphones not connected"})
+    pick = next((p for p in card["profiles"] if p["id"] == cid), None)
+    if not pick:
+        return out({"ok": False, "error": "codec not offered by this headphone: " + cid})
+    dev = holder_devs(addr).get(cid)
+    if not dev or not dev["address"]:
+        return set_codec(addr, cid)   # nobody holds it any more: a plain switch
+    other = dev["address"]
+    ocard = read_card(other)
+    best = best_free(other, cid)
+    base = {"codec": pick["label"], "holder": dev["name"]}
+    if not ocard or not best:
+        return out(dict(base, ok=False, code="codec_busy", error="%s has no free codec to move to" % dev["name"]))
+    ok, err = switch(other, best["profile"], ocard["active"])
+    if not ok:
+        return out(dict(base, ok=False, error=("could not move %s: %s" % (dev["name"], err))[:200]))
+    ok, err = switch(addr, pick["profile"], card["active"])
+    if not ok:
+        back, _ = switch(other, ocard["active"], best["profile"])   # put the other one back
+        return out(dict(base, ok=False, restored=bool(back), error=err))
+    return out(dict(status(addr), moved={"name": dev["name"], "address": other, "codec": best["label"]}))
+
+
+def set_lowlat(addr, on):
+    card = read_card(addr)
+    if not card:
+        return out({"ok": False, "error": "headphones not connected"})
+    st = state().get(addr.upper(), {})
+    if on:
+        low = lowest_latency(card["profiles"])
+        if not low:
+            return out({"ok": False, "error": "no codec to pick"})
+        if card["active"] != low["profile"]:
+            remember(addr, before_lowlat=card["active"])
+            ok, err = switch(addr, low["profile"], card["active"])
+            if not ok:
+                return out(dict(status(addr), ok=False, error=err))
+    else:
+        back = st.get("before_lowlat") or ""
+        names = [p["profile"] for p in card["profiles"]]
+        if back in names and back != card["active"]:
+            ok, err = switch(addr, back, card["active"])
+            if not ok:
+                return out(dict(status(addr), ok=False, error=err))
+        remember(addr, before_lowlat="")
+    return out(status(addr))
+
+
+def set_ldac(addr, q):
+    """LDAC quality goes to the BlueZ device in PipeWire (one property). Not readable back: kept here as 'last set'.
+    The stream must be alive afterwards, else the old value goes back."""
+    if q not in LDAC_Q:
+        return out({"ok": False, "error": "ldac auto|hq|sq|mq"})
+    dev = pw_device_id(addr)
+    if dev is None or not sink_of(addr):
+        return out({"ok": False, "error": "headphones not connected"})
+    old = state().get(addr.upper(), {}).get("ldac", "auto")
+
+    def put(v):
+        return run(["pw-cli", "set-param", str(dev), "Props", '{ params = [ "%s" "%s" ] }' % (LDAC_KEY, v)], 3)
+
+    rc, txt = put(q)
+    if rc != 0 or not sink_of(addr):
+        put(old)
+        return out(dict(status(addr), ok=False, error=("could not set LDAC quality: " + txt.strip())[:200]))
+    remember(addr, ldac=q)
+    return out(status(addr))
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    a = argv[1:]
+    if not a or not valid(a[0]):
+        return out({"ok": False, "error": "status ADDR | codec ADDR ID | ldac ADDR auto|hq|sq|mq | lowlat ADDR on|off"})
+    if cmd == "status" and len(a) == 1:
+        return out(status(a[0]))
+    if cmd == "codec" and len(a) == 2:
+        return set_codec(a[0], a[1])
+    if cmd == "swap" and len(a) == 2:
+        return swap_codec(a[0], a[1])
+    if cmd == "ldac" and len(a) == 2:
+        return set_ldac(a[0], a[1])
+    if cmd == "lowlat" and len(a) == 2 and a[1] in ("on", "off"):
+        return set_lowlat(a[0], a[1] == "on")
+    out({"ok": False, "error": "status ADDR | codec ADDR ID | ldac ADDR auto|hq|sq|mq | lowlat ADDR on|off"})
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

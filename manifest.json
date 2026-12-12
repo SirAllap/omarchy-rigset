@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.sirallap.rigset",
+  "name": "Rigset",
+  "version": "4.1.0",
+  "author": "SirAllap",
+  "license": "MIT",
+  "description": "Rigset: one command center for your desk. Mouse DPI, profiles and per-app switching, keyboards, Sony headphones, system audio output and microphone voice profiles.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Rigset",
+    "description": "Command center for your mice, keyboards, headphones, audio output and microphone",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

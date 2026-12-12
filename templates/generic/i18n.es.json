@@ -1,0 +1,16 @@
+{
+  "Connection": "Conexión",
+  "DEVICE": "DISPOSITIVO",
+  "Device": "Dispositivo",
+  "Display": "Pantalla",
+  "Firmware": "Firmware",
+  "Model": "Modelo",
+  "Power LED": "Power LED",
+  "Read from the device": "Leído del dispositivo",
+  "STATUS": "STATUS",
+  "Saved": "Guardado",
+  "Status": "Status",
+  "Vendor : product": "Fabricante : producto",
+  "off": "no",
+  "on": "sí"
+}

@@ -1,0 +1,1443 @@
+#!/usr/bin/env -S python3 -I
+"""dh747-bcorne-ctl: JSON bridge between the DH747 BCORNE page and the keyboard (a split Corne-style board on Vial firmware: VIA protocol 9 + Vial, raw HID).
+One JSON line out, in the common.py shape: {"ok": true, ...} or {"ok": false, "error": "...", "code": "..."}.
+
+  dh747-bcorne-ctl detect              {ok, found}      sysfs only (the device is never opened). found false = no tile, no page.
+  dh747-bcorne-ctl read                {ok, features, <state>}  read only (VIA/Vial get commands).
+  dh747-bcorne-ctl set <name> <value>  {ok, set, <state>}  writes ONE setting, reads it back, answers the state read back.
+  dh747-bcorne-ctl profile-preview [json]   layer 0 as the Gaming layout would put it, plus one game's own keys {"r.c": code} (read-only, never writes).
+  dh747-bcorne-ctl profile-apply [json] | profile-restore   gaming profile on layer 0 (watcher only: needs RIGSET_BCORNE_LIVE=1, or BORNE_FAKE=1), under the flock.
+  dh747-bcorne-ctl gaming-key <rule|-> <row.col> <code|reset>   one key of the generic Gaming layout ("-") or of one game (rule index); no board access.
+  dh747-bcorne-ctl serve               persistent mode (common.serve): one JSON request per line.
+
+The node is found by scanning /sys/class/hidraw for 6401:45D4 with a report descriptor whose first usage is 0xFF60/0x61 (never a fixed hidrawN).
+Only the frames in allowed() can leave this program. Never sent: keymap/EEPROM reset, bootloader jump, macro reset, set_buffer, set keycode,
+macro writes, Vial unlock/lock, or anything else not listed. Settings:
+  knob        left knob (Vial encoder 0) on layer 1: volume | scroll | zoom   (Vial set_encoder, both directions, read back with get_encoder)
+  effect      VialRGB mode: off | solid | breathe | rainbow                  (VialRGB set_mode, read back, then lighting save so it survives a replug)
+  brightness  VialRGB value in % of the board's maximum, 0..100 (refused while the effect is off: the firmware ignores it then)
+  hue         VialRGB hue, 0..255 (same)
+Test seam: BORNE_FAKE=1 answers the same frames from a simulated keyboard (state under STATE_DIR); STUB_OFF=1 = off, STUB_LOG=<file> logs calls.
+"""
+import fcntl
+import glob
+import json
+import lzma
+import re
+import os
+import select
+import struct
+import sys
+import time
+
+here = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, here)
+import common  # noqa: E402
+from common import fail, out  # noqa: E402
+
+VID, PID = 0x6401, 0x45D4
+LAYER_KEYS_SKIP = {0x0000, 0x0001}          # KC_NO, KC_TRANSPARENT: not counted as a key set on a layer
+
+# VIA (protocol 9) and Vial command bytes
+GET_PROTOCOL, LAYER_COUNT, GET_BUFFER = 0x01, 0x11, 0x12
+MACRO_COUNT, MACRO_SIZE, MACRO_GET = 0x0C, 0x0D, 0x0E
+LIGHT_SET, LIGHT_GET, LIGHT_SAVE = 0x07, 0x08, 0x09
+VRGB_INFO, VRGB_MODE, VRGB_SUPPORTED = 0x40, 0x41, 0x42
+VIAL = 0xFE
+VIAL_KBID, VIAL_DEF_SIZE, VIAL_DEF, VIAL_GET_ENC, VIAL_SET_ENC = 0x00, 0x01, 0x02, 0x03, 0x04
+VIAL_QS_QUERY, VIAL_QS_GET, VIAL_QS_SET = 0x09, 0x0A, 0x0B          # 0x0C (QMK settings reset) is never sent
+VIAL_DYN = 0x0D
+DYN_COUNT, DYN_TD_GET, DYN_TD_SET, DYN_COMBO_GET, DYN_COMBO_SET, DYN_KO_GET, DYN_KO_SET, DYN_AR_GET, DYN_AR_SET = range(9)
+GET_KEYCODE, SET_KEYCODE, MACRO_SET = 0x04, 0x05, 0x0F
+MACRO_WRITE_OK = [False]
+
+# keycodes that reboot, flash or wipe the board: never written anywhere (QK_BOOT, QK_REBOOT, QK_DEBUG_TOGGLE, QK_CLEAR_EEPROM, QK_MAKE)
+BLOCKED = set(range(0x7C00, 0x7C05))
+
+
+def blocked(code):
+    return code in BLOCKED
+
+
+def dyn_keys(op, b):
+    """The keycodes inside a dynamic-entry set frame (tap dance, combo, key override, alt repeat)."""
+    if op == DYN_TD_SET:
+        return struct.unpack("<4H", bytes(b[:8]))
+    if op == DYN_COMBO_SET:
+        return struct.unpack("<5H", bytes(b[:10]))
+    if op in (DYN_KO_SET, DYN_AR_SET):
+        return struct.unpack("<2H", bytes(b[:4]))
+    return ()
+
+
+# QMK settings Rigset may write (Vial qsid -> (English name, min, max, bytes)). Read back after every write.
+QS = {7: ("Tapping term", 50, 1000, 2), 20: ("Tapping toggle", 1, 10, 1), 19: ("Tap-hold Caps delay", 0, 1000, 2),
+      5: ("One-shot tap toggle", 1, 10, 1), 6: ("One-shot timeout", 0, 10000, 2), 4: ("Auto Shift timeout", 50, 1000, 2)}
+
+# knob: (direction 0, direction 1) keycodes, QMK numbering of Vial protocol 6
+KNOB = {"volume": (0x00AA, 0x00A9), "scroll": (0x00DA, 0x00D9), "zoom": (0x012D, 0x012E)}
+KNOB_LAYER, KNOB_INDEX = 0, 0                 # layer 1, left knob
+# VialRGB effect ids (vialrgb_effects.inc)
+EFFECT = {"off": 0, "solid": 2, "breathe": 6, "rainbow": 14}
+
+FEATURES = ["knob", "layers", "effect", "brightness", "hue", "macros", "keymap", "effects", "speed", "sat", "tapdance", "combos", "overrides", "altrepeat", "qmk"]
+SETTINGS = {"knob": list(KNOB), "effect": list(EFFECT), "brightness": {"min": 0, "max": 100}, "hue": {"min": 0, "max": 255},
+            "effect_id": {"min": 0, "max": 0xFFFF}, "speed": {"min": 0, "max": 255}, "sat": {"min": 0, "max": 255},
+            "color": "hue,sat"}   # one swatch = hue and saturation in one frame: "H,S", each 0..255
+
+FAKE_FILE = os.path.join(common.STATE_DIR, "dh747-bcorne-fake.json")
+
+
+class CtlError(Exception):
+    pass
+
+
+def allowed(buf):
+    """The only frames that may be sent. Everything else is refused before it reaches the device."""
+    c = buf[0]
+    if c in (GET_PROTOCOL, LAYER_COUNT, GET_BUFFER, MACRO_COUNT, MACRO_SIZE, MACRO_GET, LIGHT_SAVE, GET_KEYCODE):
+        return True
+    if c == SET_KEYCODE:
+        return not blocked(buf[4] << 8 | buf[5])
+    if c == MACRO_SET:
+        return MACRO_WRITE_OK[0]                 # only inside write_macros(), after the backup
+    if c == VIAL and buf[1] in (VIAL_QS_QUERY, VIAL_QS_GET):
+        return True
+    if c == VIAL and buf[1] == VIAL_QS_SET:
+        return (buf[2] | buf[3] << 8) in QS
+    if c == VIAL and buf[1] == VIAL_DYN:
+        if buf[2] in (DYN_COUNT, DYN_TD_GET, DYN_COMBO_GET, DYN_KO_GET, DYN_AR_GET):
+            return True
+        if buf[2] in (DYN_TD_SET, DYN_COMBO_SET, DYN_KO_SET, DYN_AR_SET):
+            return not any(blocked(k) for k in dyn_keys(buf[2], buf[4:4 + 12]))
+    if c == LIGHT_GET:
+        return buf[1] in (VRGB_INFO, VRGB_MODE, VRGB_SUPPORTED)
+    if c == LIGHT_SET:
+        return buf[1] == VRGB_MODE
+    if c == VIAL:
+        if buf[1] in (VIAL_KBID, VIAL_DEF_SIZE, VIAL_DEF, VIAL_GET_ENC):
+            return True
+        if buf[1] == VIAL_SET_ENC:
+            return buf[4] in (0, 1) and not blocked(buf[5] << 8 | buf[6])
+    return False
+
+
+def pkt(*b):
+    if len(b) > 32:
+        raise CtlError("packet too long")
+    return bytes(b) + bytes(32 - len(b))
+
+
+def first_usage(desc):
+    """(usage_page, usage) before the first collection of a report descriptor."""
+    i, page, usage = 0, None, None
+    while i < len(desc):
+        p = desc[i]
+        if p == 0xFE:
+            i += 3 + (desc[i + 1] if i + 1 < len(desc) else 0)
+            continue
+        size = (0, 1, 2, 4)[p & 3]
+        data = int.from_bytes(desc[i + 1:i + 1 + size], "little")
+        typ, tag = (p >> 2) & 3, p >> 4
+        if typ == 1 and tag == 0 and page is None:
+            page = data
+        elif typ == 2 and tag == 0 and usage is None:
+            usage = data
+        elif typ == 0 and tag == 0xA:
+            return page, usage
+        i += 1 + size
+    return page, usage
+
+
+def find_node():
+    """(/dev/hidrawN, usb serial) of the raw channel, or (None, "")."""
+    for p in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(p + "/device/uevent") as f:
+                uev = f.read()
+            if ("HID_ID=0003:%08X:%08X" % (VID, PID)) not in uev.upper():
+                continue
+            with open(p + "/device/report_descriptor", "rb") as f:
+                desc = f.read()
+        except OSError:
+            continue
+        if first_usage(desc) == (0xFF60, 0x61):
+            serial = ""
+            try:
+                with open(os.path.realpath(p + "/device") + "/../../serial") as f:
+                    serial = f.read().strip()
+            except OSError:
+                pass
+            return "/dev/" + os.path.basename(p), serial
+    return None, ""
+
+
+# ---- transports ----
+class Hid:
+    def __init__(self):
+        self.path, self.serial = find_node()
+        if not self.path:
+            raise CtlError("device not found (6401:45D4 raw HID)")
+        self.fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+
+    def close(self):
+        if self.fd is not None:
+            fd, self.fd = self.fd, None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def xfer(self, buf, timeout=1.0):
+        for _ in range(2):
+            while select.select([self.fd], [], [], 0)[0]:
+                os.read(self.fd, 64)
+            os.write(self.fd, b"\x00" + buf)
+            if select.select([self.fd], [], [], timeout)[0]:
+                return os.read(self.fd, 64)
+        raise CtlError("no reply to command 0x%02X" % buf[0])
+
+
+# the layout this board reports (Vial definition), so the simulated board draws the real shape
+FAKE_DEF = json.loads("{\"name\":\"BORNE\",\"matrix\":{\"rows\":10,\"cols\":7},\"lighting\":\"vialrgb\",\"layouts\":{\"keymap\":[[{\"y\":0.2,\"x\":3,\"p\":\"CHICKLET\",\"f\":8,\"fa\":[1]},\"0,3\",{\"x\":7},\"5,3\"],[{\"y\":-0.95,\"x\":10},\"5,2\"],[{\"y\":-0.9,\"x\":2},\"0,2\",{\"x\":1},\"0,4\",{\"x\":7},\"5,4\"],[{\"y\":-0.85,\"c\":\"#aaaaaa\",\"f\":9,\"fa\":[1]},\"0,0\",{\"c\":\"#cccccc\",\"f\":8,\"fa\":[1]},\"0,1\",{\"x\":3},\"0,5\",{\"x\":3},\"5,1\",{\"x\":3},\"5,5\",{\"c\":\"#aaaaaa\",\"f\":6,\"fa\":[1]},\"5,6\"],[{\"y\":-0.75,\"x\":6,\"c\":\"#cccccc\",\"f\":8,\"fa\":[1]},\"1,6\",{\"x\":1},\"6,0\"],[{\"y\":-0.55,\"x\":3},\"1,3\",{\"x\":7},\"6,3\"],[{\"y\":-0.9500000000000002,\"x\":10},\"6,2\"],[{\"y\":-0.8999999999999999,\"x\":2},\"1,2\",{\"x\":1},\"1,4\",{\"x\":7},\"6,4\"],[{\"y\":-0.8500000000000001,\"c\":\"#aaaaaa\"},\"1,0\",{\"c\":\"#cccccc\"},\"1,1\",{\"x\":3},\"1,5\",{\"x\":3},\"6,1\",{\"x\":3},\"6,5\",{\"c\":\"#aaaaaa\",\"f\":6,\"fa\":[1]},\"6,6\"],[{\"y\":-0.75,\"x\":6,\"c\":\"#cccccc\",\"f\":8,\"fa\":[1]},\"2,6\",{\"x\":1},\"7,0\"],[{\"y\":-0.5499999999999998,\"x\":3},\"2,3\",{\"x\":7},\"7,3\"],[{\"y\":-0.8500000000000001,\"x\":2},\"2,2\",{\"x\":1,\"n\":true},\"2,4\",{\"x\":5,\"n\":true},\"7,2\",{\"x\":1},\"7,4\"],[{\"y\":-0.8500000000000001,\"c\":\"#aaaaaa\",\"f\":6,\"fa\":[1]},\"2,0\",{\"c\":\"#cccccc\",\"f\":8,\"fa\":[1]},\"2,1\",{\"x\":3},\"2,5\",{\"x\":3},\"7,1\",{\"x\":3},\"7,5\",{\"c\":\"#aaaaaa\",\"f\":6,\"fa\":[1]},\"7,6\"],[{\"y\":-0.75,\"x\":6,\"c\":\"#cccccc\",\"f\":8,\"fa\":[1]},\"3,6\",{\"x\":1},\"8,0\"],[{\"y\":-0.5499999999999998,\"x\":3},\"3,3\",{\"x\":7},\"8,3\"],[{\"y\":-0.8500000000000001,\"x\":2},\"3,2\",{\"x\":1},\"3,4\",{\"x\":5},\"8,2\",{\"x\":1},\"8,4\"],[{\"y\":-0.8500000000000001,\"c\":\"#aaaaaa\",\"f\":5,\"fa\":[1]},\"3,0\",{\"c\":\"#cccccc\",\"f\":8,\"fa\":[1]},\"3,1\",{\"x\":3},\"3,5\",{\"x\":3},\"8,1\",{\"x\":3},\"8,5\",{\"c\":\"#aaaaaa\",\"f\":5,\"fa\":[1]},\"8,6\"],[{\"y\":-0.15000000000000036,\"x\":3.75,\"f\":9,\"fa\":[1]},\"4,3\",{\"x\":5.5},\"9,3\"],[{\"y\":0.40000000000000036,\"c\":\"#cccccc\",\"f\":3},\"0,0\\n\\n\\n\\n\\n\\n\\n\\n\\ne\",\"0,1\\n\\n\\n\\n\\n\\n\\n\\n\\ne\",{\"x\":11},\"1,0\\n\\n\\n\\n\\n\\n\\n\\n\\ne\",\"1,1\\n\\n\\n\\n\\n\\n\\n\\n\\ne\"],[{\"r\":15,\"rx\":5,\"ry\":4.5,\"c\":\"#777777\",\"f\":9,\"fa\":[1]},\"4,4\"],[{\"r\":30,\"rx\":6.25,\"y\":-0.25,\"x\":0.09999999999999964,\"c\":\"#aaaaaa\",\"h\":1.5},\"4,5\"],[{\"r\":-30,\"rx\":8.75,\"y\":-0.25,\"x\":-1.0999999999999996,\"f\":8,\"fa\":[1],\"h\":1.5},\"9,1\"],[{\"r\":-15,\"rx\":10,\"x\":-1,\"c\":\"#777777\",\"f\":9,\"fa\":[1]},\"9,2\"]]}}")
+FAKE0 = {"mode": 0, "speed": 65, "h": 93, "s": 245, "v": 10, "enc": [0x00AA, 0x00A9], "keys": {}, "encs": {}, "dyn": {}, "qs": {"7": 200, "20": 5, "5": 5, "6": 5000},
+         "macros": ""}
+
+
+class Fake:
+    """Answers the same frames as the keyboard, from a state file. Only the frames the real board would get."""
+    path, serial = "fake", "vial:00000000"
+    LAYERS, ROWS, COLS, MAXV = 6, 10, 7, 50
+    sets = 0
+    MACROS = b"\x01\x02\xe0\x01\x01\x09\x01\x03\xe0\x00hi\x00" + bytes(36)
+
+    def __init__(self):
+        try:
+            with open(FAKE_FILE) as f:
+                self.st = dict(FAKE0, **json.load(f))
+        except (OSError, ValueError):
+            self.st = dict(FAKE0)
+        self.defn = lzma.compress(json.dumps(FAKE_DEF).encode())
+        km = bytearray()
+        for l in range(self.LAYERS):
+            for i in range(self.ROWS * self.COLS):
+                km += struct.pack(">H", (0x04 + i % 26) if l == 0 or i % (l + 2) == 0 else 0x0001)
+        self.km = bytes(km)
+
+    def close(self):
+        pass
+
+    def macros(self):
+        return bytes.fromhex(self.st["macros"]) if self.st.get("macros") else self.MACROS
+
+    def _save(self):
+        common.ensure_state_dir()
+        common.write_atomic(FAKE_FILE, json.dumps(self.st))
+
+    def xfer(self, b):
+        c, r = b[0], bytearray(b)
+        st = self.st
+        if c == GET_PROTOCOL:
+            r[1:3] = b"\x00\x09"
+        elif c == LAYER_COUNT:
+            r[1] = self.LAYERS
+        elif c == GET_BUFFER:
+            off, n = b[1] << 8 | b[2], b[3]
+            km = bytearray(self.km)
+            for k, v in st["keys"].items():
+                l, rw, cl = map(int, k.split("."))
+                o = ((l * self.ROWS + rw) * self.COLS + cl) * 2
+                km[o:o + 2] = struct.pack(">H", v)
+            r[4:4 + n] = km[off:off + n]
+        elif c == GET_KEYCODE:
+            k = "%d.%d.%d" % (b[1], b[2], b[3])
+            o = ((b[1] * self.ROWS + b[2]) * self.COLS + b[3]) * 2
+            r[4:6] = struct.pack(">H", st["keys"].get(k, struct.unpack(">H", self.km[o:o + 2])[0]))
+        elif c == SET_KEYCODE:
+            Fake.sets += 1
+            if os.environ.get("BORNE_FAKE_FAIL_AT") == str(Fake.sets) or (os.environ.get("BORNE_FAKE_FAIL_FROM", "").isdigit() and Fake.sets >= int(os.environ["BORNE_FAKE_FAIL_FROM"])):
+                raise CtlError("fake board: write %d refused" % Fake.sets)      # test seam: a write that fails (this process counts its own writes)
+            once = os.environ.get("BORNE_FAKE_FAIL_ONCE")      # test seam: the first write of all processes fails, then it works
+            if once and not os.path.exists(once):
+                open(once, "w").close()
+                raise CtlError("fake board: first write refused")
+            st["keys"]["%d.%d.%d" % (b[1], b[2], b[3])] = b[4] << 8 | b[5]
+            self._save()
+        elif c == MACRO_SET:
+            off, n = b[1] << 8 | b[2], b[3]
+            buf = bytearray(self.macros())
+            buf[off:off + n] = b[4:4 + n]
+            st["macros"] = bytes(buf).hex()
+            self._save()
+        elif c == LIGHT_GET and b[1] == VRGB_SUPPORTED:
+            ids = [i for i in (1, 2, 6, 14) if i > (b[2] | b[3] << 8)]
+            r[2:32] = struct.pack("<15H", *(ids + [0xFFFF] * (15 - len(ids))))
+        elif c == VIAL and b[1] == VIAL_QS_QUERY:
+            ids = [q for q in sorted(map(int, st["qs"])) if q >= (b[2] | b[3] << 8)]
+            r[0:32] = struct.pack("<16H", *(ids + [0xFFFF] * (16 - len(ids))))
+        elif c == VIAL and b[1] == VIAL_QS_GET:
+            r[0] = 0
+            r[1:5] = struct.pack("<I", st["qs"].get(str(b[2] | b[3] << 8), 0))
+        elif c == VIAL and b[1] == VIAL_QS_SET:
+            q = b[2] | b[3] << 8
+            st["qs"][str(q)] = int.from_bytes(bytes(b[4:4 + QS[q][3]]), "little")
+            self._save()
+        elif c == VIAL and b[1] == VIAL_DYN and b[2] == DYN_COUNT:
+            r[0:5] = bytes((4, 4, 4, 4, 0))
+        elif c == VIAL and b[1] == VIAL_DYN:
+            kinds = {DYN[k][0]: k for k in DYN}
+            sets = {DYN[k][1]: k for k in DYN}
+            if b[2] in kinds:
+                kind = kinds[b[2]]
+                fmt = DYN[kind][2]
+                raw = bytes.fromhex(st["dyn"].get("%s.%d" % (kind, b[3]), "")) or struct.pack(fmt, *([0] * len(DYN[kind][3])))
+                r[0] = 0
+                r[1:1 + len(raw)] = raw
+            else:
+                kind = sets[b[2]]
+                st["dyn"]["%s.%d" % (kind, b[3])] = bytes(b[4:4 + struct.calcsize(DYN[kind][2])]).hex()
+                self._save()
+        elif c == MACRO_COUNT:
+            r[1] = 15
+        elif c == MACRO_SIZE:
+            r[1:3] = struct.pack(">H", len(self.MACROS))
+        elif c == MACRO_GET:
+            off, n = b[1] << 8 | b[2], b[3]
+            r[4:4 + n] = self.macros()[off:off + n]
+        elif c == LIGHT_GET and b[1] == VRGB_INFO:
+            r[2:5] = bytes((1, 0, self.MAXV))
+        elif c == LIGHT_GET and b[1] == VRGB_MODE:
+            r[2:8] = struct.pack("<HBBBB", st["mode"], st["speed"], st["h"], st["s"], st["v"])
+        elif c == LIGHT_SET and b[1] == VRGB_MODE:
+            flaky = os.environ.get("BORNE_FAKE_FAIL_LIGHT")     # test seam: a file holding how many lighting writes still fail, across processes
+            if flaky and os.path.exists(flaky):
+                with open(flaky) as f:
+                    left = int(f.read() or 0)
+                if left > 0:
+                    common.write_atomic(flaky, str(left - 1))
+                    raise CtlError("fake board: lighting write refused")
+            mode, speed, h, s, v = struct.unpack("<HBBBB", b[2:8])
+            st["mode"] = mode
+            if st["mode"]:                  # like QMK: colour, speed and brightness are ignored while the matrix is off
+                st["speed"], st["h"], st["s"], st["v"] = speed, h, s, min(v, self.MAXV)
+            self._save()
+        elif c == LIGHT_SAVE:
+            pass
+        elif c == VIAL and b[1] == VIAL_KBID:
+            r[0:12] = struct.pack("<I", 6) + bytes(8)
+        elif c == VIAL and b[1] == VIAL_DEF_SIZE:
+            r[0:4] = struct.pack("<I", len(self.defn))
+        elif c == VIAL and b[1] == VIAL_DEF:
+            blk = struct.unpack("<I", b[2:6])[0]
+            ch = self.defn[blk * 32:blk * 32 + 32]
+            r[0:32] = ch + bytes(32 - len(ch))
+        elif c == VIAL and b[1] == VIAL_GET_ENC:
+            if (b[2], b[3]) == (KNOB_LAYER, KNOB_INDEX):
+                r[0:4] = struct.pack(">HH", *st["enc"])
+            else:
+                r[0:4] = struct.pack(">HH", *st["encs"].get("%d.%d" % (b[2], b[3]), [0, 0]))
+        elif c == VIAL and b[1] == VIAL_SET_ENC:
+            if (b[2], b[3]) == (KNOB_LAYER, KNOB_INDEX):
+                st["enc"][b[4]] = b[5] << 8 | b[6]
+            else:
+                st["encs"].setdefault("%d.%d" % (b[2], b[3]), [0, 0])[b[4]] = b[5] << 8 | b[6]
+            self._save()
+        else:
+            r[0] = 0xFF
+        return bytes(r)
+
+
+def _fake():
+    return os.environ.get("BORNE_FAKE") == "1"
+
+
+def _off():
+    return os.environ.get("STUB_OFF") == "1"
+
+
+class Board:
+    def __init__(self):
+        self.t = Fake() if _fake() else Hid()
+
+    def close(self):
+        self.t.close()
+
+    def req(self, *b):
+        buf = pkt(*b)
+        if not allowed(buf):
+            raise CtlError("command %s is not allowed" % buf[:2].hex(" "))
+        r = self.t.xfer(buf)
+        if r[0] == 0xFF and b[0] != VIAL:
+            raise CtlError("command 0x%02X not handled by the firmware" % b[0])
+        return r
+
+    # ---- reads ----
+    def chunks(self, cmd, size):
+        buf = bytearray()
+        for off in range(0, size, 28):
+            n = min(28, size - off)
+            buf += self.req(cmd, off >> 8, off & 255, n)[4:4 + n]
+        return bytes(buf)
+
+    def definition(self):
+        size = struct.unpack("<I", self.req(VIAL, VIAL_DEF_SIZE)[:4])[0]
+        if not 0 < size < 65536:
+            raise CtlError("odd Vial definition size %d" % size)
+        # the layout never changes without a firmware flash: kept per board (serial) and size, so a page opens in a few
+        # hundred ms instead of reading ~100 blocks every time; a different size reads it again
+        key = re.sub(r"[^A-Za-z0-9]", "_", "%s-%d" % (getattr(self.t, "serial", "") or "x", size))
+        cache = os.path.join(common.STATE_DIR, "dh747-bcorne-def-%s.json" % key)
+        try:
+            with open(cache) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            pass
+        defn = self._definition(size)
+        try:
+            os.makedirs(common.STATE_DIR, exist_ok=True)
+            with open(cache + ".tmp", "w") as f:
+                json.dump(defn, f)
+            os.replace(cache + ".tmp", cache)
+        except OSError:
+            pass
+        return defn
+
+    def _definition(self, size):
+        raw = bytearray()
+        blk = 0
+        while len(raw) < size:
+            raw += self.req(VIAL, VIAL_DEF, *struct.pack("<I", blk))[:32]
+            blk += 1
+        return json.loads(lzma.decompress(bytes(raw[:size])))
+
+    def light(self):
+        r = self.req(LIGHT_GET, VRGB_MODE)
+        mode, speed, h, s, v = struct.unpack("<HBBBB", r[2:8])
+        return {"mode": mode, "speed": speed, "h": h, "s": s, "v": v}
+
+    def max_v(self):
+        m = self.req(LIGHT_GET, VRGB_INFO)[4]
+        return m or 255
+
+    def knob(self):
+        r = self.req(VIAL, VIAL_GET_ENC, KNOB_LAYER, KNOB_INDEX)
+        pair = (r[0] << 8 | r[1], r[2] << 8 | r[3])
+        return next((k for k, v in KNOB.items() if v == pair), "other")
+
+
+# ---- layout (Vial definition, KLE format) ----
+def parse_layout(defn):
+    """KLE rows -> [{x, y, w, h, r, rx, ry, row, col, enc, dir}] in key units (enc -1 = a key)."""
+    out = []
+    r = rx = ry = 0.0
+    y = 0.0
+    for row in (defn.get("layouts") or {}).get("keymap") or []:
+        x = rx
+        w = h = 1.0
+        for it in row:
+            if isinstance(it, dict):
+                if "r" in it:
+                    r = float(it["r"])
+                if "rx" in it:
+                    rx = float(it["rx"]); x = rx; y = ry
+                if "ry" in it:
+                    ry = float(it["ry"]); x = rx; y = ry
+                x += float(it.get("x", 0)); y += float(it.get("y", 0))
+                w = float(it.get("w", w)); h = float(it.get("h", h))
+                continue
+            lines = str(it).split("\n")
+            k = {"x": round(x, 4), "y": round(y, 4), "w": w, "h": h, "r": r, "rx": rx, "ry": ry, "row": -1, "col": -1, "enc": -1, "dir": -1}
+            a = lines[0].split(",")
+            if len(lines) > 9 and lines[9] == "e" and len(a) == 2:
+                k["enc"], k["dir"] = int(a[0]), int(a[1])
+            elif len(a) == 2 and a[0].isdigit() and a[1].isdigit():
+                k["row"], k["col"] = int(a[0]), int(a[1])
+            else:
+                x += w; w = h = 1.0
+                continue
+            out.append(k)
+            x += w
+            w = h = 1.0
+        y += 1
+    return out
+
+
+def keymap(b, defn, layers, keys):
+    rows, cols = int(defn["matrix"]["rows"]), int(defn["matrix"]["cols"])
+    km = b.chunks(GET_BUFFER, layers * rows * cols * 2)
+    codes = [list(struct.unpack(">%dH" % (rows * cols), km[l * rows * cols * 2:(l + 1) * rows * cols * 2])) for l in range(layers)]
+    bk = backup_load()
+    if bk:                       # a game layout is on the board: the Keys tab shows and edits the normal layout (the backup)
+        for pos, code in bk["layer0"].items():
+            r_, c_ = map(int, pos.split("."))
+            if r_ < rows and c_ < cols:
+                codes[0][r_ * cols + c_] = code
+    nenc = max([k["enc"] for k in keys] + [-1]) + 1
+    enc = []
+    for l in range(layers):
+        el = []
+        for i in range(nenc):
+            rr = b.req(VIAL, VIAL_GET_ENC, l, i)
+            el.append([rr[0] << 8 | rr[1], rr[2] << 8 | rr[3]])
+        enc.append(el)
+    per = []
+    for l in range(layers):
+        per.append([codes[l][k["row"] * cols + k["col"]] if k["enc"] < 0 else enc[l][k["enc"]][k["dir"]] for k in keys])
+    return codes, cols, per, enc
+
+
+# ---- gaming profile: plain keys on layer 0 while a game has focus (mod-tap and layer-tap send only their letter) ----
+BACKUP_FILE = os.path.join(common.STATE_DIR, "bcorne-layer0.json")
+LOCK_FILE = os.path.join(common.STATE_DIR, "bcorne.lock")
+APPS_LOCK_FILE = os.path.join(common.STATE_DIR, "apps.lock")      # apps.json read-modify-write only (logi-ctl takes the same one): never held across a board write
+
+
+class locked:
+    """Every write verb runs under this flock, so the page's calls and the watcher never interleave frames.
+    shared_wait=N: a reader that takes the lock shared and gives up after N seconds (then reads unlocked) instead of waiting for a long apply."""
+    def __init__(self, path=None, shared_wait=None):
+        self.path, self.shared_wait = path or LOCK_FILE, shared_wait
+
+    def __enter__(self):
+        common.ensure_state_dir()
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        if self.shared_wait is None:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            return self
+        end = time.monotonic() + self.shared_wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.05)
+        return self
+
+    def __exit__(self, *a):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+
+
+def game_code(code):
+    """No hold behaviour in a game: home row mods (mod-tap, 0x2000-0x3FFF) and layer-tap keys (0x4000-0x4FFF) send only their plain key;
+    nothing else changes."""
+    if code & 0xFF and (0x2000 <= code <= 0x4FFF):
+        return code & 0xFF
+    return code
+
+
+GAMING_FILE = os.path.join(common.STATE_DIR, "bcorne-gaming.json")
+# The generic Gaming layout = layer 0 with every hold behaviour taken off (letters and numbers stay where they are) + these keys, placed
+# like a normal keyboard (a Q3). A default is skipped where layer 0 holds a letter or a digit there.
+# (Design notes are not shipped.)
+DEFAULT_GAMING = {"0.0": 0x29,      # Esc        left column, top
+                  "1.0": 0x2B,      # Tab        left column
+                  "2.0": 0x39,      # Caps Lock  left column, home row
+                  "3.0": 0xE1,      # Left Shift left column, bottom
+                  "4.3": 0xE0,      # Left Ctrl  outer left thumb: the nearest to a bottom-left corner
+                  "4.4": 0xE2,      # Left Alt   middle left thumb
+                  "4.5": 0x2C,      # Space      inner left thumb (the tall key)
+                  "9.1": 0x28,      # Enter      inner right thumb
+                  "9.2": 0x2A,      # Backspace  middle right thumb
+                  "5.6": 0x2A}      # Backspace  top-right corner
+
+
+def keys_clean(raw):
+    """{"r.c": code} with only well formed positions and allowed codes."""
+    out = {}
+    for k, v in (raw.items() if isinstance(raw, dict) else []):
+        if isinstance(k, str) and re.fullmatch(r"\d{1,2}\.\d{1,2}", k) and isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0xFFFF and not blocked(v):
+            out[k] = v
+    return out
+
+
+def gaming_saved():
+    """The keys the user set on the generic Gaming layout (file), {} when none."""
+    try:
+        with open(GAMING_FILE) as f:
+            return keys_clean(json.load(f).get("keys"))
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def plain_alnum(code):
+    return 0x04 <= code <= 0x27
+
+
+def game_target(normal, saved, extra):
+    """{"r.c": code} the board carries in a game: layer 0 without hold behaviour, the default corner keys, the user's Gaming keys,
+    then the game's own keys (extra), each layer on top of the one before."""
+    out = {}
+    for pos, v in normal.items():
+        c = game_code(v)
+        if pos in extra:
+            c = extra[pos]
+        elif pos in saved:
+            c = saved[pos]
+        elif pos in DEFAULT_GAMING and not plain_alnum(c):
+            c = DEFAULT_GAMING[pos]
+        out[pos] = c
+    return out
+
+
+def backup_load(strict=False):
+    """{"layer0": {"row.col": code}, "game": {"row.col": code on the board in game state}} or None (no file).
+    A file that exists but cannot be read is None for the page's read; with strict=True it raises CtlError: the file is
+    kept, nobody overwrites it and the apply/restore/key verbs fail loudly."""
+    try:
+        with open(BACKUP_FILE) as f:
+            d = json.load(f)
+        bk = {"layer0": {k: int(v) for k, v in d["layer0"].items()}, "game": {k: int(v) for k, v in d.get("game", {}).items()}}
+        for k in ("light", "light_game"):
+            if k in d:
+                bk[k] = {n: int(d[k][n]) for n in LIGHT_FIELDS}
+        if d.get("light_pending"):
+            bk["light_pending"] = True
+        return bk
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        if strict:
+            raise CtlError("the backup file %s is unreadable; kept as it is, nothing was written" % BACKUP_FILE)
+        return None
+
+
+def backup_save(bk):
+    common.ensure_state_dir()
+    tmp = BACKUP_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(dict({"v": 1, "layer0": bk["layer0"], "game": bk["game"]}, **{k: bk[k] for k in ("light", "light_game", "light_pending") if k in bk}), f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, BACKUP_FILE)
+
+
+def backup_drop():
+    try:
+        os.unlink(BACKUP_FILE)
+    except FileNotFoundError:
+        pass
+
+
+def layer0_read(b):
+    """{"row.col": code} for every key position of layer 0 (encoders are not part of the profile)."""
+    defn = b.definition()
+    rows, cols = int(defn["matrix"]["rows"]), int(defn["matrix"]["cols"])
+    km = b.chunks(GET_BUFFER, rows * cols * 2)
+    codes = struct.unpack(">%dH" % (rows * cols), km[:rows * cols * 2])
+    return {"%d.%d" % (k["row"], k["col"]): codes[k["row"] * cols + k["col"]] for k in parse_layout(defn) if k["enc"] < 0}
+
+
+def key_write(b, pos, code):
+    """One SET_KEYCODE on layer 0, read back. Raises CtlError on a refused write or a different read-back."""
+    r_, c_ = map(int, pos.split("."))
+    b.req(SET_KEYCODE, 0, r_, c_, code >> 8, code & 255)
+    r = b.req(GET_KEYCODE, 0, r_, c_)
+    if (r[4] << 8 | r[5]) != code:
+        raise CtlError("key %s reads back 0x%04X, wanted 0x%04X" % (pos, r[4] << 8 | r[5], code))
+
+
+# ---- the Gaming lighting on the board's own LEDs: the rainbow effect, full brightness, normal speed. (The UI keeps the Gaming purple.) Never saved to the board's EEPROM.
+LIGHT_FIELDS = ("mode", "speed", "h", "s", "v")
+GAMING_HS = (187, 143)                      # hue/sat sent along; the rainbow effect ignores them
+GAMING_SPEED = 128                          # VialRGB normal speed
+LIGHT_TRIES = 3                             # the rainbow is how you know Gaming is on: retried, logged, then retried by the watcher
+
+
+def light_write(b, lt):
+    """One set_mode, read back. While the matrix is off the board ignores colour, speed and brightness, so only the mode is compared."""
+    b.req(LIGHT_SET, VRGB_MODE, *struct.pack("<HBBBB", *(lt[n] for n in LIGHT_FIELDS)))
+    back = b.light()
+    if (back["mode"] != lt["mode"]) or (lt["mode"] and back != lt):
+        raise CtlError("lighting reads back %s" % back)
+
+
+def light_same(a, b):
+    return a["mode"] == b["mode"] and (not a["mode"] or a == b)
+
+
+def keys_write(b, codes):
+    """The profile's hot path: every key back to back, then ONE read of the layer to verify all of them (not one read-back per key)."""
+    if not codes:
+        return
+    for pos, code in codes.items():
+        r_, c_ = map(int, pos.split("."))
+        b.req(SET_KEYCODE, 0, r_, c_, code >> 8, code & 255)
+    back = layer0_read(b)
+    bad = [p for p, c in codes.items() if back.get(p) != c]
+    if bad:
+        raise CtlError("key %s reads back 0x%04X, wanted 0x%04X" % (bad[0], back.get(bad[0], 0), codes[bad[0]]))
+
+
+def light_apply(b, bk, repaint=False):
+    """Rainbow, the old lighting kept in the backup (first apply only). Gaming is always rainbow: whatever is picked while gaming becomes the Normal lighting."""
+    cur = b.light()
+    # light_pending: our own write has not been confirmed, so what is on the board is not the user's choice. REPAINT: the board was re-plugged.
+    if "light" in bk and not bk.get("light_pending") and not repaint:
+        game = bk.get("light_game", bk["light"])
+        if light_same(cur, game):
+            return                          # already rainbow
+        if cur["mode"] != EFFECT["rainbow"]:
+            if not light_same(cur, bk["light"]):
+                bk["light"] = cur                     # Gaming is always rainbow: the effect picked in game is the Normal lighting, back at restore
+        elif (cur["h"], cur["s"]) != GAMING_HS:
+            bk["light"] = dict(bk["light"], h=cur["h"], s=cur["s"])      # a colour picked while the rainbow runs is the Normal colour
+    elif "light" not in bk:
+        bk["light"] = cur
+    bk["light_game"] = {"mode": EFFECT["rainbow"], "speed": GAMING_SPEED, "h": GAMING_HS[0], "s": GAMING_HS[1], "v": b.max_v()}
+    bk["light_pending"] = True
+    backup_save(bk)                         # on disk before the write
+    light_write(b, bk["light_game"])
+    del bk["light_pending"]
+    backup_save(bk)
+
+
+def light_restore(b, bk):
+    if "light" not in bk or "light_game" not in bk:
+        return
+    pending = bk.get("light_pending")       # a half-done Gaming write: the old lighting goes back whatever the board shows
+    cur = b.light()
+    old = bk["light"]
+    if not pending and cur["mode"] != EFFECT["rainbow"] and not light_same(cur, bk["light_game"]):
+        return                              # another effect picked while gaming and not re-applied since: kept
+    if cur["mode"] == EFFECT["rainbow"] and (cur["h"], cur["s"]) != GAMING_HS:
+        old = dict(old, h=cur["h"], s=cur["s"])      # a colour picked while the rainbow runs is the Normal colour
+    if not old["mode"]:
+        light_write(b, dict(old, mode=EFFECT["solid"]))     # colour and brightness back first: the board ignores them once off
+    light_write(b, old)
+
+
+APPS_FILE = os.path.join(common.STATE_DIR, "apps.json")
+GAME_STATE = os.path.join(common.STATE_DIR, "bcorne-game.json")
+
+
+def games_rules(raw):
+    return [{"name": str(r.get("name") or r.get("match") or "")[:60], "match": str(r.get("match") or "")[:80],
+             "by": "title" if r.get("by") == "title" else "class", "enabled": r.get("enabled") is not False,
+             "icon": r["icon"][:200] if isinstance(r.get("icon"), str) else "",
+             "keys": keys_clean(r.get("keys"))}
+            for r in (raw if isinstance(raw, list) else []) if isinstance(r, dict) and r.get("match")][:32]
+
+
+def games_read():
+    """The page's view of the gaming mode: the game list (apps.json "bcorne"), the watcher's state file, and whether the watcher lives. Writes nothing."""
+    try:
+        with open(APPS_FILE) as f:
+            c = json.load(f).get("bcorne")
+    except (OSError, ValueError, AttributeError):
+        c = None
+    c = c if isinstance(c, dict) else {}
+    try:
+        with open(GAME_STATE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    pid, alive = st.get("watcherPid"), False
+    if isinstance(pid, int) and pid > 1:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except OSError:
+            alive = False
+    return {"ok": True, "games": {"rules": games_rules(c.get("rules")), "after": "stay" if c.get("after") == "stay" else "previous",
+                                  "all_games": c.get("all_games") is True and c.get("enabled") is not False},
+            "state": {"rev": int(st.get("rev") or 0), "applied": st.get("applied") is True, "app": st.get("app"), "since": st.get("since"),
+                      "lastError": st.get("lastError"), "alive": alive}}
+
+
+def games_set(raw):
+    """games-set <json>: {rules:[{name, match, by, enabled, icon, keys}], after: "previous"|"stay", all_games: bool} into apps.json "bcorne",
+    other keys untouched. keys: {"row.col": code} this game changes on top of the Gaming layout. No board access."""
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return fail("not JSON")
+    if not isinstance(d, dict) or not isinstance(d.get("rules", []), list) or len(d.get("rules", [])) > 32:
+        return fail("bad games config")
+    for r in d.get("rules", []):
+        if not isinstance(r, dict) or not isinstance(r.get("match"), str) or not r["match"].strip():
+            return fail("every rule needs a match")
+        try:
+            re.compile(r["match"])
+        except re.error:
+            return fail("bad regex: %s" % r["match"][:40])
+    new = {"rules": games_rules(d.get("rules", [])), "after": "stay" if d.get("after") == "stay" else "previous", "all_games": d.get("all_games") is True}
+    with locked(APPS_LOCK_FILE):
+        try:
+            with open(APPS_FILE) as f:
+                doc = json.load(f)
+            if not isinstance(doc, dict):
+                doc = {}
+        except (OSError, ValueError):
+            doc = {}
+        doc["bcorne"] = new
+        tmp = APPS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(doc, f, indent=1)
+        os.replace(tmp, APPS_FILE)
+    return games_read()
+
+
+def profile_guard():
+    if os.environ.get("BORNE_FAKE") != "1" and os.environ.get("RIGSET_BCORNE_LIVE") != "1":
+        return fail("profile verbs run only from the watcher (RIGSET_BCORNE_LIVE=1) or on the fake board (BORNE_FAKE=1)")
+    return None
+
+
+def profile_apply(b, extra=None, repaint=False):
+    """Game gains focus. Caller holds the lock. Keeps an existing backup (never overwrites it), writes only keys that differ,
+    rolls back on any failed write or read-back."""
+    extra = keys_clean(extra)
+    saved = gaming_saved()
+    board = layer0_read(b)
+    bk = backup_load(strict=True)
+    fresh = bk is None
+    if fresh:
+        bk = {"layer0": dict(board), "game": {}}
+    skip = set()
+    tgt = game_target(bk["layer0"], saved, extra)
+    for pos, bv in list(bk["layer0"].items()):
+        cur = board.get(pos)
+        if cur is None:
+            continue
+        if cur not in (bv, game_code(bv), tgt[pos], bk["game"].get(pos)):
+            bk["layer0"][pos] = cur         # changed outside Rigset (Vial): keep it, never overwrite it
+            skip.add(pos)
+    backup_save(bk)                         # the backup is on disk before the first write
+    tgt = game_target(bk["layer0"], saved, extra)
+    todo = {p: tgt[p] for p in bk["layer0"] if p in board and p not in skip and tgt[p] != board[p]}
+    try:
+        keys_write(b, todo)
+    except (CtlError, OSError) as e:
+        try:
+            keys_write(b, {p: board[p] for p in todo})
+        except (CtlError, OSError):
+            return fail("apply failed (%s); rollback failed, the backup is kept" % e, code="rollback")
+        if fresh:
+            backup_drop()
+        return fail("apply failed, rolled back: %s" % e, code="apply")
+    bk["game"] = {p: (tgt[p] if p not in skip else board[p]) for p in bk["layer0"] if p in board}
+    backup_save(bk)
+    res = {"ok": True, "applied": True, "written": len(todo), "kept": len(skip)}
+    for n in range(1, LIGHT_TRIES + 1):
+        try:
+            light_apply(b, bk, repaint)
+            res.pop("light_error", None)
+            break
+        except (CtlError, OSError) as e:
+            res["light_error"] = str(e)     # the layout stays, restore still puts the old lighting back, the watcher retries
+            sys.stderr.write("dh747-bcorne-ctl: rainbow write failed (try %d/%d): %s\n" % (n, LIGHT_TRIES, e))
+            if n < LIGHT_TRIES:
+                time.sleep(0.2)
+    return res
+
+
+def profile_restore(b):
+    """Game loses focus. Caller holds the lock. A key the user changed while gaming stays as it is; the rest goes back from the backup."""
+    bk = backup_load(strict=True)
+    if bk is None:
+        return {"ok": True, "restored": False, "written": 0}
+    board = layer0_read(b)
+    kept = 0
+    todo = {}
+    try:
+        for pos, bv in bk["layer0"].items():
+            cur = board.get(pos)
+            if cur is None or cur == bv:
+                continue
+            if cur == bk["game"].get(pos, game_code(bv)) or cur == game_code(bv):
+                todo[pos] = bv
+            else:
+                kept += 1                   # changed by the user while gaming (page or Vial)
+        keys_write(b, todo)
+        written = len(todo)
+        light_restore(b, bk)
+    except (CtlError, OSError) as e:
+        return fail("restore failed: %s" % e, code="restore")     # the backup stays: the watcher retries
+    backup_drop()
+    return {"ok": True, "restored": True, "written": written, "kept": kept}
+
+
+def gaming_key(rule, pos, raw):
+    """gaming-key <rule|-> <row.col> <code|reset>: one key of the generic Gaming layout (rule "-", file bcorne-gaming.json) or of one game
+    (rule = its index in apps.json "bcorne" rules). reset drops it: back to the default, or back to the Gaming key. No board access."""
+    if not re.fullmatch(r"\d{1,2}\.\d{1,2}", pos):
+        return fail("bad key position")
+    if raw == "reset":
+        code = None
+    else:
+        try:
+            code = int(raw, 0)
+        except ValueError:
+            return fail("bad keycode")
+        if not 0 <= code <= 0xFFFF or blocked(code):
+            return fail("keycode 0x%04X is not allowed" % code)
+    with locked(APPS_LOCK_FILE):
+        if rule == "-":
+            keys = gaming_saved()
+            keys.pop(pos, None)
+            if code is not None:
+                keys[pos] = code
+            common.ensure_state_dir()
+            tmp = GAMING_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"v": 1, "keys": keys}, f)
+            os.replace(tmp, GAMING_FILE)
+        else:
+            try:
+                with open(APPS_FILE) as f:
+                    doc = json.load(f)
+                rules = doc["bcorne"]["rules"]
+                r = rules[int(rule)]
+                if int(rule) < 0 or not isinstance(r, dict):
+                    raise IndexError
+            except (OSError, ValueError, KeyError, IndexError, TypeError):
+                return fail("no such game")
+            keys = keys_clean(r.get("keys"))
+            keys.pop(pos, None)
+            if code is not None:
+                keys[pos] = code
+            r["keys"] = keys
+            tmp = APPS_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f, indent=1)
+            os.replace(tmp, APPS_FILE)
+    return games_read()
+
+
+def profile_cmd(cmd, opts=()):
+    bad = profile_guard()
+    if bad:
+        return bad
+    if _off():
+        return fail("device not found")
+    with locked():
+        try:
+            b = Board()
+        except (CtlError, OSError) as e:
+            return fail(str(e))
+        try:
+            return profile_apply(b, *opts) if cmd == "profile-apply" else profile_restore(b)
+        except (CtlError, OSError, ValueError, KeyError, lzma.LZMAError) as e:
+            return fail(str(e))
+        finally:
+            b.close()
+
+
+def preview_cmd(extra=None):
+    """profile-preview: layer 0 as the game layout puts it on the board, computed from the normal layout (the backup while a game
+    layout is applied, else the board). READ-ONLY: no write frame, no backup, no lock held for writing."""
+    if _off():
+        return fail("device not found")
+    try:
+        b = Board()
+    except (CtlError, OSError) as e:
+        return fail(str(e))
+    try:
+        defn = b.definition()
+        keys = parse_layout(defn)
+        _, _, per, _ = keymap(b, defn, b.req(LAYER_COUNT)[1], keys)
+        normal = per[0]
+        extra = keys_clean(extra)
+        tgt = game_target({"%d.%d" % (k["row"], k["col"]): c for c, k in zip(normal, keys) if k["enc"] < 0}, gaming_saved(), extra)
+        game = [tgt["%d.%d" % (k["row"], k["col"])] if k["enc"] < 0 else c for c, k in zip(normal, keys)]
+        own = [i for i, k in enumerate(keys) if k["enc"] < 0 and "%d.%d" % (k["row"], k["col"]) in extra]
+        return {"ok": True, "preview": {"codes": game, "changed": [i for i, (a, g) in enumerate(zip(normal, game)) if a != g], "own": own}}
+    except (CtlError, OSError, ValueError, KeyError, lzma.LZMAError) as e:
+        return fail(str(e))
+    finally:
+        b.close()
+
+
+# ---- macros (Vial: 0x01 prefix; 1/2/3 tap/down/up 8-bit, 4 delay, 5/6/7 tap/down/up 16-bit) ----
+def macro_decode(raw):
+    acts, text, i = [], "", 0
+    while i < len(raw):
+        c = raw[i]
+        if c == 1 and i + 1 < len(raw):
+            if text:
+                acts.append({"t": "text", "v": text}); text = ""
+            a = raw[i + 1]
+            if a in (1, 2, 3) and i + 2 < len(raw):
+                acts.append({"t": ("tap", "down", "up")[a - 1], "k": raw[i + 2]}); i += 3
+            elif a in (5, 6, 7) and i + 3 < len(raw):
+                acts.append({"t": ("tap", "down", "up")[a - 5], "k": raw[i + 2] | raw[i + 3] << 8}); i += 4
+            elif a == 4 and i + 3 < len(raw):
+                acts.append({"t": "delay", "ms": (raw[i + 2] - 1) + (raw[i + 3] - 1) * 255}); i += 4
+            else:
+                return None
+        elif 0x20 <= c < 0x7F or c in (9, 10):
+            text += chr(c); i += 1
+        else:
+            return None
+    if text:
+        acts.append({"t": "text", "v": text})
+    return acts
+
+
+def macro_encode(acts):
+    out = bytearray()
+    if not isinstance(acts, list):
+        raise CtlError("a macro is a list of actions")
+    for n, a in enumerate(acts):
+        t = a.get("t") if isinstance(a, dict) else None
+        if t == "text":
+            v = a.get("v")
+            if not isinstance(v, str) or not v or any(not (0x20 <= ord(ch) < 0x7F or ch in "\t\n") for ch in v):
+                raise CtlError("action %d: text must be printable ASCII" % n)
+            out += v.encode("ascii")
+        elif t in ("tap", "down", "up"):
+            k = a.get("k")
+            if not isinstance(k, int) or isinstance(k, bool) or not 0 < k <= 0xFFFF or blocked(k):
+                raise CtlError("action %d: bad keycode %r" % (n, k))
+            i = ("tap", "down", "up").index(t)
+            out += bytes((1, 1 + i, k)) if k < 256 else bytes((1, 5 + i, k & 255, k >> 8))
+        elif t == "delay":
+            ms = a.get("ms")
+            if not isinstance(ms, int) or isinstance(ms, bool) or not 0 <= ms <= 9999:
+                raise CtlError("action %d: delay must be 0..9999 ms" % n)
+            out += bytes((1, 4, ms % 255 + 1, ms // 255 + 1))
+        else:
+            raise CtlError("action %d: unknown type %r" % (n, t))
+    if 0 in out:
+        raise CtlError("a macro cannot contain a zero byte")
+    return bytes(out)
+
+
+MACRO_BACKUP_DIR = os.path.join(common.STATE_DIR, "dh747-bcorne-macros")
+
+
+def macros_read(b):
+    count = b.req(MACRO_COUNT)[1]
+    size = struct.unpack(">H", b.req(MACRO_SIZE)[1:3])[0]
+    buf = b.chunks(MACRO_GET, size) if size else b""
+    parts = buf.split(b"\0")[:count]
+    parts += [b""] * (count - len(parts))
+    return count, size, buf, parts
+
+
+def write_macro(b, idx, acts):
+    count, size, cur, parts = macros_read(b)
+    if not 0 <= idx < count:
+        raise CtlError("macro %d does not exist" % idx)
+    for i, p in enumerate(parts):
+        if i != idx and macro_decode(p) is None:
+            raise CtlError("macro %d is not readable; refusing to rewrite the buffer" % (i + 1))
+    parts[idx] = macro_encode(acts)
+    body = b"\0".join(parts)
+    if len(body) > size - 1:
+        raise CtlError("the macros need %d bytes, the keyboard has %d" % (len(body), size))
+    new = body + bytes(size - len(body))
+    # back up the whole buffer first (never overwritten: one file per change)
+    os.makedirs(MACRO_BACKUP_DIR, mode=0o700, exist_ok=True)
+    import time
+    with open(os.path.join(MACRO_BACKUP_DIR, "%d.bin" % int(time.time() * 1000)), "wb") as f:
+        f.write(cur)
+    MACRO_WRITE_OK[0] = True
+    try:
+        for off in range(0, size, 28):
+            chunk = new[off:off + 28]
+            if chunk != cur[off:off + 28]:
+                b.req(MACRO_SET, off >> 8, off & 255, len(chunk), *chunk)
+    finally:
+        MACRO_WRITE_OK[0] = False
+    if b.chunks(MACRO_GET, size) != new:
+        raise CtlError("the macros read back different; a backup is in %s" % MACRO_BACKUP_DIR)
+
+
+# ---- Vial dynamic entries ----
+DYN = {"tapdance": (DYN_TD_GET, DYN_TD_SET, "<5H", ("tap", "hold", "double", "taphold", "term")),
+       "combos": (DYN_COMBO_GET, DYN_COMBO_SET, "<5H", ("k1", "k2", "k3", "k4", "out")),
+       "overrides": (DYN_KO_GET, DYN_KO_SET, "<3H4B", ("trigger", "replacement", "layers", "mods", "neg", "supp", "options")),
+       "altrepeat": (DYN_AR_GET, DYN_AR_SET, "<2H2B", ("key", "alt", "mods", "options"))}
+
+
+def dyn_counts(b):
+    r = b.req(VIAL, VIAL_DYN, DYN_COUNT)
+    return {"tapdance": r[0], "combos": r[1], "overrides": r[2], "altrepeat": r[3]}
+
+
+def dyn_get(b, kind, i):
+    get, _, fmt, names = DYN[kind]
+    r = b.req(VIAL, VIAL_DYN, get, i)
+    if r[0] != 0:
+        raise CtlError("%s %d: the keyboard answered status %d" % (kind, i, r[0]))
+    return dict(zip(names, struct.unpack(fmt, bytes(r[1:1 + struct.calcsize(fmt)]))))
+
+
+def dyn_set(b, kind, i, entry):
+    _, put, fmt, names = DYN[kind]
+    vals = [int(entry[n]) for n in names]
+    payload = struct.pack(fmt, *vals)
+    b.req(VIAL, VIAL_DYN, put, i, *payload)
+    back = dyn_get(b, kind, i)
+    if [back[n] for n in names] != vals:
+        raise CtlError("%s %d reads back %s" % (kind, i, back))
+
+
+# ---- QMK settings ----
+def qs_get(b, q):
+    r = b.req(VIAL, VIAL_QS_GET, q & 255, q >> 8)
+    n = QS[q][3] if q in QS else 2
+    return int.from_bytes(bytes(r[1:1 + n]), "little")
+
+
+def qs_set(b, q, v):
+    name, lo, hi, n = QS[q]
+    if not lo <= v <= hi:
+        raise CtlError("%s must be %d..%d" % (name, lo, hi))
+    b.req(VIAL, VIAL_QS_SET, q & 255, q >> 8, *v.to_bytes(n, "little"))
+    if qs_get(b, q) != v:
+        raise CtlError("%s reads back %d" % (name, qs_get(b, q)))
+
+
+def qs_present(b):
+    out, cur = [], 0
+    for _ in range(16):
+        r = b.req(VIAL, VIAL_QS_QUERY, cur & 255, cur >> 8)
+        ids = [i for i in struct.unpack("<16H", bytes(r[:32])) if i != 0xFFFF]
+        out += ids
+        if len(ids) < 16:
+            break
+        cur = ids[-1] + 1
+    return out
+
+
+def effects(b):
+    out, last = [], 0
+    for _ in range(20):
+        r = b.req(LIGHT_GET, VRGB_SUPPORTED, last & 255, last >> 8)
+        ids = [i for i in struct.unpack("<15H", bytes(r[2:32])) if i != 0xFFFF]
+        if not ids:
+            break
+        out += ids
+        last = ids[-1]
+        if len(ids) < 15:
+            break
+    return [0] + [i for i in out if i != 0]
+
+
+def layout_keys(defn):
+    """Keys of the layout (encoders and labels not counted)."""
+    n = 0
+    for row in (defn.get("layouts") or {}).get("keymap") or []:
+        for k in row:
+            if isinstance(k, str) and not k.split("\n")[-1] == "e":
+                n += 1
+    return n
+
+
+MODS = {0xE0: "Ctrl", 0xE1: "Shift", 0xE2: "Alt", 0xE3: "Super", 0xE4: "Ctrl", 0xE5: "Shift", 0xE6: "AltGr", 0xE7: "Super"}
+NAMES = {0x28: "Enter", 0x29: "Esc", 0x2A: "Bksp", 0x2B: "Tab", 0x2C: "Space", 0x2D: "-", 0x2E: "=", 0x2F: "[", 0x30: "]", 0x31: "\\",
+         0x33: ";", 0x34: "'", 0x35: "`", 0x36: ",", 0x37: ".", 0x38: "/", 0x4F: "Right", 0x50: "Left", 0x51: "Down", 0x52: "Up"}
+
+
+def keyname(k):
+    if 0x04 <= k <= 0x1D:
+        return chr(ord("A") + k - 0x04)
+    if 0x1E <= k <= 0x27:
+        return "1234567890"[k - 0x1E]
+    if 0x3A <= k <= 0x45:
+        return "F%d" % (k - 0x39)
+    return MODS.get(k) or NAMES.get(k) or "0x%02X" % k
+
+
+def macro_summary(raw):
+    """Vial macro bytes -> a short readable line ("Ctrl+F", "hi"), or None when it is empty or not decodable."""
+    parts, held, text, i = [], [], "", 0
+    while i < len(raw):
+        b = raw[i]
+        if b == 1 and i + 1 < len(raw):
+            a = raw[i + 1]
+            if text:
+                parts.append(text)
+                text = ""
+            if a in (1, 2, 3) and i + 2 < len(raw):
+                k, i = raw[i + 2], i + 3
+            elif a in (5, 6, 7) and i + 3 < len(raw):
+                k, i = raw[i + 2] | raw[i + 3] << 8, i + 4
+                a -= 4
+            elif a == 4:
+                i += 4
+                continue
+            else:
+                return None
+            if a == 2 and k in MODS:
+                held.append(MODS[k])
+            elif a == 3 and k in MODS:
+                if MODS[k] in held:
+                    held.remove(MODS[k])
+            elif a in (1, 2):
+                parts.append("+".join(held + [keyname(k)]))
+        elif 0x20 <= b < 0x7F or b in (9, 10):
+            text += chr(b)
+            i += 1
+        else:
+            return None
+    if text:
+        parts.append(text)
+    return " ".join(parts) if parts else None
+
+
+def snapshot(b, full=True):
+    """Every value the page shows, read from the keyboard."""
+    proto = struct.unpack(">H", b.req(GET_PROTOCOL)[1:3])[0]
+    vial = struct.unpack("<I", b.req(VIAL, VIAL_KBID)[:4])[0]
+    layers = b.req(LAYER_COUNT)[1]
+    defn = b.definition()
+    rows, cols = int(defn["matrix"]["rows"]), int(defn["matrix"]["cols"])
+    km = b.chunks(GET_BUFFER, layers * rows * cols * 2)
+    layer_keys = []
+    for l in range(layers):
+        codes = struct.unpack(">%dH" % (rows * cols), km[l * rows * cols * 2:(l + 1) * rows * cols * 2])
+        layer_keys.append(sum(1 for c in codes if c not in LAYER_KEYS_SKIP))
+    count = b.req(MACRO_COUNT)[1]
+    size = struct.unpack(">H", b.req(MACRO_SIZE)[1:3])[0]
+    mb = b.chunks(MACRO_GET, size) if size else b""
+    macros = []
+    for i, raw in enumerate(mb.split(b"\0")[:count]):
+        s = macro_summary(raw)
+        if s:
+            macros.append({"i": i, "text": s})
+    lt, maxv = b.light(), b.max_v()
+    rev = {v: k for k, v in EFFECT.items()}
+    serial = b.t.serial
+    extra = {}
+    if full:
+        keys = parse_layout(defn)
+        _, _, per, enc = keymap(b, defn, layers, keys)
+        extra = {"layout": keys, "map": per, "effects": effects(b), "macro_actions": [macro_decode(p) for p in mb.split(b"\0")[:count]]}
+        cnt = dyn_counts(b)
+        for kind in DYN:
+            extra[kind] = [dyn_get(b, kind, i) for i in range(min(cnt[kind], 32))]
+        present = qs_present(b)
+        extra["qmk"] = {str(q): qs_get(b, q) for q in QS if q in present}
+        extra["qmk_names"] = {str(q): QS[q][0] for q in QS if q in present}
+        extra["qmk_range"] = {str(q): [QS[q][1], QS[q][2]] for q in QS if q in present}
+    return dict(extra, **{"proto": "VIA %d · Vial %d" % (proto, vial), "fw": serial.replace("vial:", "Vial ") if serial else "Vial",
+            "keys": layout_keys(defn), "layer_count": layers, "layer_keys": layer_keys,
+            "knob": b.knob(), "effect": rev.get(lt["mode"], "other"), "effect_id": lt["mode"],
+            "brightness": round(lt["v"] * 100 / maxv), "hue": lt["h"], "sat": lt["s"], "speed": lt["speed"],
+            "macros": macros, "macro_count": count, "macro_used": len(mb.rstrip(b"\0")), "macro_size": size})
+
+
+def write(b, name, val):
+    """One setting: write, read back, compare."""
+    if name == "knob":
+        codes = KNOB[val]
+        for d, code in enumerate(codes):
+            b.req(VIAL, VIAL_SET_ENC, KNOB_LAYER, KNOB_INDEX, d, code >> 8, code & 255)
+        back = b.knob()
+        if back != val:
+            raise CtlError("the knob reads back %s" % back)
+        return
+    lt = b.light()
+    if name in ("brightness", "hue") and lt["mode"] == 0:
+        raise CtlError("the lighting is off: pick an effect first")    # QMK ignores colour and brightness while the matrix is off
+    if name in ("speed", "sat", "color") and lt["mode"] == 0:
+        raise CtlError("the lighting is off: pick an effect first")
+    if name == "effect":
+        lt["mode"] = EFFECT[val]
+    elif name == "effect_id":
+        if val not in effects(b):
+            raise CtlError("effect %d is not on this keyboard" % val)
+        lt["mode"] = val
+    elif name == "speed":
+        lt["speed"] = val
+    elif name == "sat":
+        lt["s"] = val
+    elif name == "brightness":
+        lt["v"] = round(val * b.max_v() / 100)
+    elif name == "hue":
+        lt["h"] = val
+    elif name == "color":
+        lt["h"], lt["s"] = (int(p) for p in val.split(","))
+    b.req(LIGHT_SET, VRGB_MODE, *struct.pack("<HBBBB", lt["mode"], lt["speed"], lt["h"], lt["s"], lt["v"]))
+    back = b.light()
+    if back != lt:
+        raise CtlError("lighting reads back %s" % back)
+    b.req(LIGHT_SAVE)
+
+
+def _log(args):
+    if os.environ.get("STUB_LOG"):
+        with open(os.environ["STUB_LOG"], "a") as f:
+            f.write(" ".join(args) + "\n")
+
+
+def _allowed(name, val):
+    a = SETTINGS[name]
+    if name == "color":
+        return isinstance(val, str) and re.fullmatch(r"\d{1,3},\d{1,3}", val) is not None and all(int(p) <= 255 for p in val.split(","))
+    if isinstance(a, dict):
+        return isinstance(val, int) and a["min"] <= val <= a["max"]
+    return val in a
+
+
+WRITE_VERBS = ("set", "key", "macro", "dyn", "qs")
+
+
+def json_arg(args, i):
+    try:
+        return json.loads(args[i]) if len(args) > i else None
+    except ValueError:
+        return None
+
+
+def dispatch(args):
+    args = list(args)
+    cmd = args[0] if args else ""
+    if cmd == "games":
+        return games_read()
+    if cmd == "gaming-key":
+        return gaming_key(args[1], args[2], args[3]) if len(args) == 4 else fail("usage: gaming-key <rule|-> <row.col> <code|reset>")
+    if cmd == "games-set":
+        return games_set(args[1]) if len(args) == 2 else fail("usage: games-set <json>")
+    if cmd in ("profile-apply", "profile-restore"):
+        _log(args)
+        return profile_cmd(cmd, (json_arg(args, 1), "repaint" in args[2:]) if cmd == "profile-apply" else ())    # profile-apply [json]: the game's own keys; takes the lock itself
+    if cmd in WRITE_VERBS:
+        with locked():
+            return _dispatch(args)
+    if cmd == "profile-preview":
+        _log(args)
+        with locked(shared_wait=3):
+            return preview_cmd(json_arg(args, 1))
+    if cmd == "read":
+        with locked(shared_wait=3):      # board and backup are read between two writes of a restore, never in the middle (after 3 s: unlocked)
+            return _dispatch(args)
+    return _dispatch(args)
+
+
+def _dispatch(args):
+    _log(args)
+    cmd = args[0] if args else ""
+    if cmd == "detect":
+        return {"ok": True, "found": not _off() and (_fake() or find_node()[0] is not None)}
+    if cmd in ("key", "macro", "dyn", "qs"):
+        return extra_cmd(cmd, args[1:])
+    if cmd not in ("read", "set", "light"):
+        return fail("unknown command: %s" % cmd)
+    if cmd == "set":
+        if len(args) != 3:
+            return fail("usage: set <name> <value>")
+        name, raw = args[1], args[2]
+        if name not in SETTINGS:
+            return fail("unknown setting: %s" % name)
+        val = int(raw) if raw.lstrip("-").isdigit() else raw
+        if not _allowed(name, val):
+            return fail("bad value for %s: %s" % (name, raw))
+    if _off():
+        return fail("device not found")
+    try:
+        b = Board()
+    except CtlError as e:
+        return fail(str(e))
+    except OSError as e:
+        return fail(str(e))
+    try:
+        if cmd == "set":
+            write(b, name, val)
+            return dict(snapshot(b, full=False), ok=True, set=name, effect_id=b.light()["mode"], features=FEATURES)
+        if cmd == "light":
+            # the All tile's colour at startup (ModeProbe): the lighting alone, a few frames
+            lt = b.light()
+            return {"ok": True, "effect_id": lt["mode"], "brightness": round(lt["v"] * 100 / b.max_v()), "hue": lt["h"], "sat": lt["s"], "speed": lt["speed"]}
+        return dict(snapshot(b), ok=True, features=FEATURES)
+    except (CtlError, OSError, ValueError, KeyError, lzma.LZMAError) as e:
+        return fail(str(e))
+    finally:
+        b.close()
+
+
+def extra_cmd(cmd, a):
+    """key <layer> <index> <code> | macro <index> <json> | dyn <kind> <index> <json> | qs <qsid> <value>: one write, read back,
+    answer the part of the state it changed."""
+    if _off():
+        return fail("device not found")
+    try:
+        b = Board()
+    except (CtlError, OSError) as e:
+        return fail(str(e))
+    try:
+        if cmd == "key":
+            if len(a) != 3:
+                return fail("usage: key <layer> <index> <code>")
+            layer, idx, code = int(a[0]), int(a[1]), int(a[2], 0)
+            if not 0 <= code <= 0xFFFF or blocked(code):
+                return fail("keycode 0x%04X is not allowed" % code)
+            layers = b.req(LAYER_COUNT)[1]
+            defn = b.definition()
+            keys = parse_layout(defn)
+            if not 0 <= layer < layers or not 0 <= idx < len(keys):
+                return fail("no such key")
+            k = keys[idx]
+            bk = backup_load(strict=True) if (layer == 0 and k["enc"] < 0) else None
+            pos = "%d.%d" % (k["row"], k["col"])
+            if bk is not None and pos in bk["layer0"]:
+                r = b.req(GET_KEYCODE, 0, k["row"], k["col"])
+                cur = r[4] << 8 | r[5]
+                if cur == bk["game"].get(pos, game_code(bk["layer0"][pos])):
+                    bk["layer0"][pos] = code      # the board carries the game value: the edit goes to the normal layout and lands at restore
+                    backup_save(bk)
+                    _, _, per, _ = keymap(b, defn, layers, keys)
+                    return {"ok": True, "set": "key", "map": per, "knob": b.knob()}
+                bk["layer0"][pos] = code          # the board does NOT carry the game value (a restore stopped halfway): write the board too,
+                backup_save(bk)                   # so a retried restore finds board == backup and keeps the edit
+            if k["enc"] >= 0:
+                b.req(VIAL, VIAL_SET_ENC, layer, k["enc"], k["dir"], code >> 8, code & 255)
+                r = b.req(VIAL, VIAL_GET_ENC, layer, k["enc"])
+                back = r[2 * k["dir"]] << 8 | r[2 * k["dir"] + 1]
+            else:
+                b.req(SET_KEYCODE, layer, k["row"], k["col"], code >> 8, code & 255)
+                r = b.req(GET_KEYCODE, layer, k["row"], k["col"])
+                back = r[4] << 8 | r[5]
+            if back != code:
+                return fail("the key reads back 0x%04X" % back)
+            _, _, per, _ = keymap(b, defn, layers, keys)
+            return {"ok": True, "set": "key", "map": per, "knob": b.knob()}
+        if cmd == "macro":
+            idx, acts = int(a[0]), json.loads(a[1])
+            write_macro(b, idx, acts)
+            count, size, buf, parts = macros_read(b)
+            macros = [{"i": i, "text": s} for i, s in ((i, macro_summary(p)) for i, p in enumerate(parts)) if s]
+            return {"ok": True, "set": "macro", "macro_actions": [macro_decode(p) for p in parts], "macros": macros,
+                    "macro_used": len(buf.rstrip(b"\0")), "macro_size": size}
+        if cmd == "dyn":
+            kind, idx, entry = a[0], int(a[1]), json.loads(a[2])
+            if kind not in DYN:
+                return fail("unknown entry kind %s" % kind)
+            if not 0 <= idx < dyn_counts(b)[kind]:
+                return fail("no such entry")
+            dyn_set(b, kind, idx, entry)
+            return {"ok": True, "set": kind, kind: [dyn_get(b, kind, i) for i in range(min(dyn_counts(b)[kind], 32))]}
+        if cmd == "qs":
+            q, v = int(a[0]), int(a[1])
+            if q not in QS:
+                return fail("setting %d is not writable here" % q)
+            qs_set(b, q, v)
+            present = qs_present(b)
+            return {"ok": True, "set": "qmk", "qmk": {str(x): qs_get(b, x) for x in QS if x in present}}
+    except (CtlError, OSError, ValueError, KeyError, IndexError, lzma.LZMAError) as e:
+        return fail(str(e))
+    finally:
+        b.close()
+    return fail("unknown command")
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        common.die_with_parent()
+        common.serve(dispatch)
+        return
+    res = dispatch(sys.argv[1:])
+    out(res, code=0 if res.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

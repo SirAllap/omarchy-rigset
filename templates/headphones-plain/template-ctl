@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""template-ctl: FAKE helper stub for plain Bluetooth headphones: Rigset Output chain, EQ, codec, low latency. Copy it to helpers/<name>-ctl and replace the fake parts (TODO).
+One JSON line out, in the common.py shape: {"ok": true, ...} or {"ok": false, "error": "...", "code": "..."} (code from common.fail).
+
+  template-ctl detect              {ok, found}      is the device there? Read only. Presence rule: found false = the device has no tile and no page.
+  template-ctl read                {ok, features, <state>}  read only. `features` lists the sections this device has; the page hides the others.
+                                   Fails with code no_device when the device does not answer.
+  template-ctl set <name> <value>  {ok, set, <state>}  writes ONE setting, reads it back, answers the value read back.
+  template-ctl serve               persistent mode (common.serve): one JSON request per line.
+
+Rules for the real helper: never firmware / DFU / factory reset / pairing; read before write; one write per user action;
+nothing runs a write at start-up. Test switches (stub only): STUB_OFF=1 = the device is off, STUB_LOG=<file> = log every call.
+"""
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.realpath(__file__))
+for p in (here, os.path.join(here, "..", "..", "helpers"), os.path.join(here, "..", "..", "..", "helpers")):    # in helpers/, in templates/<kit>/, or a fixture
+    if os.path.exists(os.path.join(p, "common.py")):
+        sys.path.insert(0, p)
+        break
+import common  # noqa: E402
+from common import fail, out  # noqa: E402
+
+# TODO(read): the real state comes from the device. These fake values only let the page and the tests run.
+STATE0 = {"bass": 0, "battery": 80, "chain": 1, "eq0": 0, "eq1": 0, "eq2": 0, "eq3": 0, "eq4": 0, "eq_on": 1, "latency": "190 ms", "pre": 0, "preset": "flat", "services": "A2DP, AVRCP"}
+# TODO(read): `features` = the sections this device really has. Drop a name and its block disappears from the page.
+FEATURES = ["preset", "chain", "eq", "pre", "bass"]
+# TODO(write): one entry per setting the page may write: name -> list of allowed values, or {"min": a, "max": b}. Anything else is refused.
+SETTINGS = {"preset": ["flat", "gaming", "music", "movie", "voice"], "chain": [0, 1], "eq0": {"min": -15, "max": 15}, "eq1": {"min": -15, "max": 15}, "eq2": {"min": -15, "max": 15}, "eq3": {"min": -15, "max": 15}, "eq4": {"min": -15, "max": 15}, "eq_on": [0, 1], "pre": {"min": -12, "max": 12}, "bass": {"min": 0, "max": 12}}
+STATE_FILE = os.path.join(common.STATE_DIR, "template-stub-headphones-plain.json")
+
+
+def _log(args):
+    if os.environ.get("STUB_LOG"):
+        with open(os.environ["STUB_LOG"], "a") as f:
+            f.write(" ".join(args) + "\n")
+
+
+def _state():
+    try:
+        with open(STATE_FILE) as f:
+            return dict(STATE0, **json.load(f))
+    except (OSError, ValueError):
+        return dict(STATE0)
+
+
+def _off():
+    return os.environ.get("STUB_OFF") == "1"
+
+
+def _allowed(name, val):
+    a = SETTINGS[name]
+    if isinstance(a, dict):
+        return isinstance(val, int) and a["min"] <= val <= a["max"]
+    return val in a
+
+
+def dispatch(args):
+    args = list(args)
+    _log(args)
+    cmd = args[0] if args else ""
+    if cmd == "detect":
+        return {"ok": True, "found": not _off()}
+    if cmd == "read":
+        if _off():
+            return fail("device not found")
+        return dict(_state(), ok=True, features=FEATURES)
+    if cmd == "set":
+        if len(args) != 3:
+            return fail("usage: set <name> <value>")
+        if _off():
+            return fail("device not found")
+        name, raw = args[1], args[2]
+        if name not in SETTINGS:
+            return fail("unknown setting: %s" % name)
+        val = int(raw) if raw.lstrip("-").isdigit() else raw
+        if not _allowed(name, val):
+            return fail("bad value for %s: %s" % (name, raw))
+        st = _state()
+        st[name] = val                       # TODO(write): send it to the device here, then read it back
+        try:
+            common.ensure_state_dir()
+            with open(STATE_FILE, "w") as f:
+                json.dump({k: st[k] for k in SETTINGS}, f)
+        except OSError:
+            pass
+        return dict(st, ok=True, set=name, features=FEATURES)
+    return fail("unknown command: %s" % cmd)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        common.die_with_parent()
+        common.serve(dispatch)
+        return
+    res = dispatch(sys.argv[1:])
+    out(res, code=0 if res.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

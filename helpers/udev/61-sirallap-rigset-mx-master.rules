@@ -1,0 +1,8 @@
+# rigset-rule-version: 2
+# Rigset: let the logged-in user talk HID++ to the Logitech MX Master 3 (and the MX Keys that shares its receivers). Listed ids only.
+# USB receivers
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0003:046D:C52B.*|0003:046D:C534.*|0003:046D:C539.*|0003:046D:C53A.*|0003:046D:C53D.*|0003:046D:C53F.*|0003:046D:C541.*|0003:046D:C545.*|0003:046D:C547.*|0003:046D:C548.*|0003:046D:C54D.*", TAG+="uaccess"
+# Bluetooth, when the kernel driver reports the real ids
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0005:046D:B023.*|0005:046D:B36A.*", TAG+="uaccess"
+# Bluetooth, when hid-generic took the node: the kernel reports 0005:0000:0000, so match the name instead of the ids (the name is only in the parent's uevent file, not in any ATTRS or imported key; BlueZ's uhid node is this case)
+ACTION!="remove", SUBSYSTEM=="hidraw", SUBSYSTEMS=="hid", KERNELS=="0005:0000:0000.*", PROGRAM="/usr/bin/grep -qE '^HID_NAME=(MX Master 3|MX Keys)' /sys$env{DEVPATH}/../../uevent", TAG+="uaccess"

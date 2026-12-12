@@ -1,0 +1,16 @@
+{
+  "Connection": "Connection",
+  "DEVICE": "DEVICE",
+  "Device": "Device",
+  "Display": "Display",
+  "Firmware": "Firmware",
+  "Model": "Model",
+  "Power LED": "Power LED",
+  "Read from the device": "Read from the device",
+  "STATUS": "STATUS",
+  "Saved": "Saved",
+  "Status": "Status",
+  "Vendor : product": "Vendor : product",
+  "off": "off",
+  "on": "on"
+}

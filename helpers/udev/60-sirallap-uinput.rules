@@ -1,0 +1,2 @@
+# Rigset: let the logged-in user create virtual keys (button remap of the MX mice and keyboards).
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"

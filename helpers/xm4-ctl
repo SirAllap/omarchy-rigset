@@ -1,0 +1,1426 @@
+#!/usr/bin/env -S python3 -I
+"""xm4-ctl: helper of the io.github.sirallap.rigset Sony WH-1000XM4 page.
+
+Every command prints ONE json line, except watch (one line per change).
+  xm4-ctl detect                   connected Sony MDR-v1 headsets (BlueZ only, never opens the channel)
+  xm4-ctl status                   open the channel, read every verified setting, close
+  xm4-ctl set KEY VALUE            write, read back, print the fresh state (keys below)
+  xm4-ctl watch                    keep the channel open, one json line per notification; stdin takes
+                                   "set KEY VALUE" and "status" lines; closing stdin or SIGTERM closes the channel
+  xm4-ctl restore-backup           put back the settings saved before an interrupted verify (then delete the backup)
+  xm4-ctl writes                   list the writes Rigset made without a click (log: xm4-writes.log in the state dir)
+  xm4-ctl verify [KEY ...]         read, write, read back, restore, read back again for every setting
+                                   (all, or the keys named); the proof is stored in xm4-verified.json
+Keys: mode off|anc|ambient, level 1-20, voice on|off, eq-preset NAME, eq-band N(1-5|bass) V(-10..10),
+  dsee on|off, stc on|off, stc-sens auto|high|low, stc-timeout off|short|standard|long, stc-focus on|off,
+  wear on|off, apo off|taken-off, touch on|off, button ambient|google|alexa, vguide on|off.
+Global option: --addr AA:BB:.. (default: the first connected Sony headset).
+Protocol: Sony MDR v1 over RFCOMM. Every frame layout and opcode in this file is a protocol fact that was
+observed on a real WH-1000XM4 (request sent, answer read, change written and read back) and written down
+here in our own words. Nothing outside SEND_OK below is ever sent: no firmware, reset, rename, pairing or
+power-off frame exists in this file, and send() refuses any payload whose first two bytes are not listed.
+"""
+import atexit
+import errno, json, os, re, select, signal, socket, struct, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import common  # noqa: E402  (shared plumbing, next to this file)
+
+UUID_V1 = "96cc203e-5068-46ad-b32d-e316f5e069ba"
+HDR, TRL, ESC = 0x3E, 0x3C, 0x3D
+DATA, DATA2, ACK = 0x0C, 0x0E, 0x01
+STATE_DIR = common.STATE_DIR
+VERIFIED = os.path.join(STATE_DIR, "xm4-verified.json")
+NAME_RE = re.compile(r"WH-1000XM[34]|Sony", re.I)
+# What the XM4 already answered on this protocol (checked on a real WH-1000XM4): listening mode, level, voice.
+# Everything else is shown only after "verify" proved it on the unit.
+BASELINE = ("mode", "level", "voice")
+
+PRESETS = {0x00: "off", 0x10: "bright", 0x11: "excited", 0x12: "mellow", 0x13: "relaxed", 0x14: "vocal",
+           0x15: "treble", 0x16: "bass", 0x17: "speech", 0xA0: "manual", 0xA1: "custom1", 0xA2: "custom2"}
+APO = {(0x11, 0x00): "off", (0x00, 0x00): "5m", (0x01, 0x01): "30m", (0x02, 0x02): "1h", (0x03, 0x03): "3h",
+       (0x10, 0x00): "taken-off"}
+APO_SET = {"off": (0x11, 0x00), "taken-off": (0x10, 0x00)}
+STC_SENS = {0: "auto", 1: "high", 2: "low"}
+STC_TIME = {3: "off", 0: "short", 1: "standard", 2: "long"}
+BUTTON = {0: "ambient", 1: "google", 2: "alexa"}
+CODEC = {0x01: "SBC", 0x02: "AAC", 0x10: "LDAC", 0x20: "aptX", 0x21: "aptX HD"}
+
+
+def rev(d):
+    return {v: k for k, v in d.items()}
+
+
+class Busy(Exception):
+    pass
+
+
+class Fail(Exception):
+    """A refusal or failure; `code` is the stable machine name the page can test (blocked, no_state_dir)."""
+    def __init__(self, msg="", code=""):
+        super().__init__(msg)
+        self.code = code
+
+
+# ---------------------------------------------------------------- framing
+def esc(data):
+    out = bytearray()
+    for b in data:
+        if b in (HDR, TRL, ESC):
+            out += bytes([ESC, b & 0xEF])
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+def unesc(data):
+    out, i = bytearray(), 0
+    while i < len(data):
+        if data[i] == ESC:
+            i += 1
+            if i >= len(data):
+                break
+            out.append(data[i] | 0x10)
+        else:
+            out.append(data[i])
+        i += 1
+    return bytes(out)
+
+
+def encode(dtype, seq, payload=b""):
+    body = bytes([dtype, seq]) + struct.pack(">I", len(payload)) + payload
+    return bytes([HDR]) + esc(body + bytes([sum(body) & 0xFF])) + bytes([TRL])
+
+
+def decode(frame):
+    # a frame that does not add up is dropped, never guessed at
+    if len(frame) < 9 or frame[0] != HDR or frame[-1] != TRL:
+        return None
+    m = unesc(frame[1:-1])
+    if len(m) < 7:
+        return None
+    n = struct.unpack(">I", m[2:6])[0]
+    if len(m) != 7 + n or m[6 + n] != sum(m[:6 + n]) & 0xFF:
+        return None
+    return m[0], m[1], m[6:6 + n]
+
+
+# ---------------------------------------------------------------- BlueZ side (no channel)
+def run(cmd, timeout=4):
+    rc, txt = common.run(cmd, timeout, merge=False)
+    return txt if rc == 0 else ""
+
+
+def fake():
+    # test seam: a simulated headset (unix socket) named in this file or in RIGSET_XM4_FAKE_SOCKET; absent for every real user
+    p = os.environ.get("RIGSET_XM4_FAKE_SOCKET")
+    if not p:
+        try:
+            with open(os.path.join(STATE_DIR, "xm4-test-socket")) as f:
+                p = f.read().strip()
+        except OSError:
+            p = ""
+    return p
+
+
+def bz_info(addr):
+    if fake():
+        return {"connected": True, "v1": True, "name": "WH-1000XM4", "battery": 70}
+    t = run(["bluetoothctl", "info", addr])
+    m = re.search(r"Battery Percentage: 0x[0-9a-f]+ \((\d+)\)", t)
+    return {"connected": "Connected: yes" in t, "v1": UUID_V1 in t.lower(),
+            "name": (re.search(r"Name: (.*)", t) or [0, ""])[1].strip(),
+            "battery": int(m.group(1)) if m else -1}
+
+
+def detect():
+    if fake():
+        return [{"address": "AA:BB:CC:DD:EE:FF", "name": "WH-1000XM4", "battery": 70}]
+    out = []
+    for line in run(["bluetoothctl", "devices", "Connected"]).splitlines():
+        m = re.match(r"Device ((?:[0-9A-F]{2}:){5}[0-9A-F]{2}) (.*)", line)
+        if m and NAME_RE.search(m.group(2)):
+            i = bz_info(m.group(1))
+            if i["connected"] and i["v1"]:
+                out.append({"address": m.group(1), "name": m.group(2), "battery": i["battery"]})
+    return out
+
+
+def pa_codec(addr):
+    if fake():
+        return "LDAC"
+    # the codec PipeWire negotiated: Active Profile of the card, described as "... codec AAC)"
+    t = run(["pactl", "list", "cards"], 5)
+    card = re.search(r"Name: bluez_card\." + addr.replace(":", "_") + r"\n(.*?)(?=\nCard #|\Z)", t, re.S)
+    if not card:
+        return ""
+    ap = re.search(r"Active Profile: (\S+)", card.group(1))
+    if not ap:
+        return ""
+    d = re.search(re.escape(ap.group(1)) + r": .*?codec ([^),]+)", card.group(1))
+    return d.group(1) if d else ""
+
+
+def find_channel(addr):
+    # SDP over L2CAP PSM 1: ProtocolDescriptorList of the Sony service -> RFCOMM channel
+    u = bytes.fromhex(UUID_V1.replace("-", ""))
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+    s.settimeout(6)
+    try:
+        s.connect((addr, 1))
+        par = b"\x35\x11\x1c" + u + struct.pack(">H", 0xFFFF) + b"\x35\x03\x09\x00\x04" + b"\x00"
+        s.send(struct.pack(">BHH", 6, 1, len(par)) + par)
+        r = s.recv(4096)
+    finally:
+        s.close()
+    i = r.find(b"\x19\x00\x03\x08")
+    if i < 0:
+        raise Fail("no RFCOMM channel in the SDP record")
+    return r[i + 4]
+
+
+# ---------------------------------------------------------------- state parsing
+def b01(x):
+    return bool(x)
+
+
+def p_mode(p, st):
+    if len(p) < 8:
+        return
+    on, ncv = p[2] == 1, p[4]
+    st["mode"] = "off" if not on else ("ambient" if ncv == 0 else ("wind" if ncv == 1 else "anc"))
+    st["voice"] = p[6] == 1
+    st["level"] = p[7]
+    if on and ncv == 0 and p[7]:
+        st["ambient_level"] = p[7]
+
+
+def p_batt(p, st):
+    if len(p) >= 4:
+        st["battery_mdr"] = p[2]
+        st["charging"] = p[3] == 1
+
+
+def p_codec(p, st):
+    if len(p) == 3:
+        st["codec_mdr"] = CODEC.get(p[2], "")
+
+
+def p_fw(p, st):
+    if len(p) >= 4 and len(p) - 3 == p[2] and re.fullmatch(rb"[0-9.\-a-zA-Z_]+", p[3:]):
+        st["fw"] = p[3:].decode()
+
+
+def p_eq(p, st):
+    if len(p) == 10:
+        st["eq"] = {"preset": PRESETS.get(p[2], "0x%02x" % p[2]), "bass": p[4] - 10, "bands": [x - 10 for x in p[5:10]]}
+
+
+def p_bool(key, n=4, idx=3):
+    def f(p, st):
+        if len(p) == n and p[idx] in (0, 1):
+            st[key] = bool(p[idx])
+    return f
+
+
+def p_stc(p, st):
+    # A real unit sends "f9 05 02 00" after every stc write: another speak-to-chat sub-notification, not the on/off value.
+    # The write ack is "f9 05 01 <v>" and the get answer "f7 05 00 <v>"; anything else with the same first bytes is ignored.
+    if len(p) == 4 and p[3] in (0, 1) and not (p[0] == 0xF9 and p[2] != 0x01):
+        st["stc"] = bool(p[3])
+
+
+def p_apo(p, st):
+    if len(p) == 5:
+        st["apo"] = APO.get((p[3], p[4]), "0x%02x%02x" % (p[3], p[4]))
+
+
+def p_pressure(p, st):
+    if len(p) >= 6:
+        st["pressure"] = p[5] / 10.0  # 0x0a = 1.0 atm
+
+
+def p_optimizer(p, st):
+    if len(p) >= 4:
+        st["optimizer"] = "idle" if (p[2], p[3]) == (0, 0) else "running"
+
+
+def p_stc_cfg(p, st):
+    if len(p) == 6 and p[4] in (0, 1):
+        st["stc_sens"] = STC_SENS.get(p[3], "?")
+        st["stc_focus"] = bool(p[4])
+        st["stc_timeout"] = STC_TIME.get(p[5], "?")
+
+
+def p_button(p, st):
+    if len(p) == 4:
+        st["button"] = BUTTON.get(p[3], "?")
+
+
+# Observed on a real unit: each feature has a "get" request and an answer whose first byte is the request
+# opcode plus 1 (the "set" acknowledgement comes as the plus 3 code); the second byte names the sub-feature.
+# feature: get payload, message type, (return codes), sub byte, parser
+FEATURES = {
+    "mode": (b"\x66\x02", DATA, (0x67, 0x69), 0x02, p_mode),
+    "battery": (b"\x10\x00", DATA, (0x11, 0x13), 0x00, p_batt),
+    "codec": (b"\x18\x00", DATA, (0x19, 0x1B), 0x00, p_codec),
+    "fw": (b"\x04\x02", DATA, (0x05,), 0x02, p_fw),
+    "eq": (b"\x56\x01", DATA, (0x57, 0x59), 0x01, p_eq),
+    "dsee": (b"\xe6\x02", DATA, (0xE7, 0xE9), 0x02, p_bool("dsee")),
+    "stc": (b"\xf6\x05", DATA, (0xF7, 0xF9), 0x05, p_stc),
+    "stc_cfg": (b"\xfa\x05", DATA, (0xFB, 0xFD), 0x05, p_stc_cfg),
+    "wear": (b"\xf6\x03", DATA, (0xF7, 0xF9), 0x03, p_bool("wear")),
+    "apo": (b"\xf6\x04", DATA, (0xF7, 0xF9), 0x04, p_apo),
+    "touch": (b"\xd6\xd1", DATA, (0xD7, 0xD9), 0xD1, p_bool("touch")),
+    "vguide": (b"\x46\x01\x01", DATA2, (0x47, 0x49), 0x01, p_bool("vguide")),
+    "pressure": (b"\x86\x01", DATA, (0x87, 0x89), 0x01, p_pressure),
+    "optimizer": (b"\x82\x01", DATA, (0x83, 0x85), 0x01, p_optimizer),
+}
+# which state keys each feature fills (what verify compares), and which feature a "set KEY" reads back
+FEAT_KEYS = {"mode": ("mode", "level", "voice"), "battery": ("battery_mdr",), "codec": ("codec_mdr",), "fw": ("fw",),
+             "eq": ("eq",), "dsee": ("dsee",), "stc": ("stc",), "stc_cfg": ("stc_sens", "stc_focus", "stc_timeout"),
+             "wear": ("wear",), "apo": ("apo",), "touch": ("touch",), "vguide": ("vguide",),
+             "pressure": ("pressure",), "optimizer": ("optimizer",)}
+SET_FEAT = {"mode": "mode", "level": "mode", "voice": "mode", "eq-preset": "eq", "eq-band": "eq", "dsee": "dsee",
+            "stc": "stc", "stc-sens": "stc_cfg", "stc-timeout": "stc_cfg", "stc-focus": "stc_cfg", "wear": "wear",
+            "apo": "apo", "touch": "touch", "button": "button", "vguide": "vguide", "optimize": "optimizer"}
+# The only frames send() lets out, by their first two bytes: the opening handshake, every get request of
+# FEATURES and the set frames build() produces (mode, eq, dsee, stc, stc config, wear, apo, touch/button, vguide).
+# Anything else (firmware, factory reset, power-off, rename, pairing) is refused here, not only avoided in build().
+SEND_OK = frozenset([b"\x00\x00"] + [g[0][:2] for g in FEATURES.values()] +
+                    [bytes(x) for x in ((0x68, 0x02), (0x58, 0x01), (0xE8, 0x02), (0xF8, 0x05), (0xFC, 0x05),
+                                        (0xF8, 0x03), (0xF8, 0x04), (0xD8, 0xD1), (0x48, 0x01), (0x84, 0x01))])
+# Refused by name even if someone adds them to SEND_OK by mistake: firmware update, factory reset, power-off, rename, pairing.
+SEND_DENY = frozenset(bytes(x) for x in ((0x30, 0x00), (0x30, 0x01), (0x32, 0x00), (0x20, 0x00), (0xC0, 0x00), (0xC0, 0x01),
+                                         (0x22, 0x00), (0x24, 0x00), (0x26, 0x00), (0x28, 0x00), (0xD0, 0x00), (0xD0, 0x01)))
+# UI feature name (what verified[] lists) of each setting; mode/level/voice are the baseline
+UI_KEYS = {"eq": "eq", "dsee": "dsee", "stc": "stc", "stc_cfg": "stc_cfg", "wear": "wear", "apo": "apo",
+           "touch": "touch", "button": "button", "vguide": "vguide", "battery": "battery", "codec": "codec", "fw": "fw",
+           "pressure": "pressure", "optimizer": "optimizer"}
+
+
+def absorb(payload, mtype, st):
+    if not payload:
+        return
+    for key, (_, mt, rets, sub, fn) in FEATURES.items():
+        if mt == mtype and payload[0] in rets and len(payload) > 1 and payload[1] == sub:
+            fn(payload, st)
+            return
+
+
+# ---------------------------------------------------------------- write log
+# Every frame that changes a setting is logged with its time and who asked. SRC "watch" and "set" are a click on the
+# page (or a typed command); anything else (verify, restore-backup) is Rigset writing by itself.
+WRITE_OPS = frozenset((0x48, 0x58, 0x68, 0x84, 0xD8, 0xE8, 0xF8, 0xFC))
+WRITES_LOG = os.path.join(STATE_DIR, "xm4-writes.log")
+SRC = "?"
+CLICK_SRC = ("watch", "set")
+
+
+def log_write(payload):
+    if not payload or payload[0] not in WRITE_OPS:
+        return
+    try:
+        if os.path.exists(WRITES_LOG) and os.path.getsize(WRITES_LOG) > 200000:
+            os.replace(WRITES_LOG, WRITES_LOG + ".1")
+        with open(WRITES_LOG, "a") as f:
+            f.write(json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "src": SRC, "pid": os.getpid(),
+                                "frame": bytes(payload).hex()}) + "\n")
+    except OSError:
+        pass
+
+
+def unclicked_writes(path=None):
+    """Log lines whose source was not a click: the writes Rigset made on its own."""
+    out = []
+    try:
+        with open(path or WRITES_LOG) as f:
+            for ln in f:
+                try:
+                    o = json.loads(ln)
+                except ValueError:
+                    continue
+                if o.get("src") not in CLICK_SRC:
+                    out.append(o)
+    except OSError:
+        pass
+    return out
+
+
+# ---------------------------------------------------------------- the link
+class Link:
+    def __init__(self, addr):
+        self.addr, self.seq, self.buf, self.st = addr, 0, bytearray(), {}
+        self.sock = None
+
+    def open(self):
+        path = fake()
+        s = None
+        try:
+            if path:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(3)
+                s.connect(path)
+            else:
+                ch = find_channel(self.addr)
+                s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+                s.settimeout(8)
+                s.connect((self.addr, ch))
+        except OSError as e:
+            if s:
+                s.close()
+            if e.errno in (errno.EBUSY, errno.ECONNREFUSED):
+                raise Busy("the channel is held by another program (%s)" % e.strerror)
+            raise Fail("the Sony channel did not open")
+        s.setblocking(False)
+        self.sock = s
+        for attempt in range(3):
+            self.send(DATA, b"\x00\x00")
+            if self.wait(lambda p, mt: p[:1] == b"\x01", 2.0) is not None:
+                return
+        self.close()
+        raise Fail("the headset did not answer the handshake")
+
+    def close(self):
+        lock_drop()
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def send(self, mtype, payload):
+        op = bytes(payload[:2])
+        if op in SEND_DENY or op not in SEND_OK:
+            raise Fail("payload %s is not in the list of frames this page may send" % op.hex(), "blocked")
+        log_write(payload)
+        try:
+            self.sock.sendall(encode(mtype, self.seq, payload))
+        except OSError:
+            raise Fail("the Sony channel closed")
+
+    def frames(self, timeout):
+        """Yield (dtype, seq, payload) for whole frames until the time is up; ACKs data frames."""
+        end = time.time() + timeout
+        while True:
+            while True:
+                a = self.buf.find(HDR)
+                if a < 0:
+                    self.buf.clear()
+                    break
+                b = self.buf.find(TRL, a + 1)
+                if b < 0:
+                    del self.buf[:a]
+                    break
+                fr = bytes(self.buf[a:b + 1])
+                del self.buf[:b + 1]
+                d = decode(fr)
+                if d is None:
+                    continue
+                if d[0] == ACK:
+                    self.seq = d[1]
+                elif d[0] in (DATA, DATA2):
+                    try:
+                        self.sock.sendall(encode(ACK, 1 - d[1]))
+                    except OSError:
+                        raise Fail("the Sony channel closed")
+                    absorb(d[2], d[0], self.st)
+                yield d
+            left = end - time.time()
+            if left <= 0:
+                return
+            r, _, _ = select.select([self.sock], [], [], min(left, 0.25))
+            if r:
+                try:
+                    chunk = self.sock.recv(4096)
+                except BlockingIOError:
+                    continue
+                except OSError as e:
+                    raise Fail("the Sony channel closed")
+                if not chunk:
+                    raise Fail("the Sony channel closed")
+                self.buf += chunk
+
+    def wait(self, match, timeout):
+        for d in self.frames(timeout):
+            if d[0] in (DATA, DATA2):
+                if match(d[2], d[0]):
+                    return d[2]
+        return None
+
+    def get(self, key, timeout=1.6):
+        g, mt, rets, sub, _ = FEATURES[key]
+        self.send(mt, g)
+        return self.wait(lambda p, m: m == mt and p[:1] and p[0] in rets and len(p) > 1 and p[1] == sub, timeout)
+
+    def put(self, mtype, payload):
+        self.send(mtype, payload)
+        for d in self.frames(1.0):
+            if d[0] == ACK:
+                return True
+        raise Fail("the headset did not acknowledge the write")
+
+    def read(self, keys):
+        """Ask each feature once; the ones that never answer stay out of the state."""
+        for k in keys:
+            self.get(k)
+        return self.st
+
+
+# ---------------------------------------------------------------- writes
+def onoff(v):
+    if v not in ("on", "off"):
+        raise Fail("value must be on or off")
+    return 1 if v == "on" else 0
+
+
+def mode_frame(mode, level, voice):
+    # the XM4 layout seen answered on a real unit: 68 02 <on 11/off 00> 01 <nc 02 / ambient 00> 01 <voice> <level>
+    v = 1 if voice else 0
+    if mode == "ambient":
+        return bytes([0x68, 0x02, 0x11, 0x01, 0x00, 0x01, v, max(1, min(20, level))])
+    if mode == "anc":
+        return bytes([0x68, 0x02, 0x11, 0x01, 0x02, 0x01, v, 0x00])
+    if mode == "off":
+        return bytes([0x68, 0x02, 0x00, 0x01, 0x00, 0x01, v, 0x00])
+    raise Fail("mode must be off, anc or ambient")
+
+
+def build(link, key, val, val2=None):
+    st = link.st
+    if key in ("mode", "level", "voice"):
+        if "mode" not in st:
+            link.get("mode")
+        if "mode" not in st:
+            raise Fail("the listening mode is not readable")
+        mode = "anc" if st["mode"] == "wind" else st["mode"]
+        level = st.get("ambient_level") or st.get("level") or 10
+        voice = st.get("voice", False)
+        if key == "mode":
+            mode = val
+        elif key == "level":
+            mode, level = "ambient", int(val)  # the stored level only moves with an ambient write, as the headset itself does
+            if not 1 <= level <= 20:
+                raise Fail("level is 1-20")
+        else:
+            voice = onoff(val) == 1
+        return DATA, mode_frame(mode, level, voice)
+    if key == "eq-preset":
+        r = rev(PRESETS)
+        if val not in r:
+            raise Fail("unknown preset")
+        return DATA, bytes([0x58, 0x01, r[val], 0x00])
+    if key == "eq-band":
+        if "eq" not in st:
+            link.get("eq")
+        if "eq" not in st:
+            raise Fail("the equalizer is not readable")
+        i, v = (0 if val == "bass" else int(val)), int(val2)
+        if not 0 <= i <= 5 or not -10 <= v <= 10:
+            raise Fail("band 1-5 or bass, value -10..10")
+        vals = [st["eq"]["bass"]] + list(st["eq"]["bands"])
+        vals[i] = v
+        return DATA, bytes([0x58, 0x01, 0xFF, 0x06] + [x + 10 for x in vals])
+    if key == "dsee":
+        return DATA, bytes([0xE8, 0x02, 0x00, onoff(val)])
+    if key == "stc":
+        return DATA, bytes([0xF8, 0x05, 0x01, onoff(val)])
+    if key in ("stc-sens", "stc-timeout", "stc-focus"):
+        if "stc_sens" not in st:
+            link.get("stc_cfg")
+        if "stc_sens" not in st:
+            raise Fail("speak-to-chat is not readable")
+        sens, focus, tmo = rev(STC_SENS)[st["stc_sens"]], int(st["stc_focus"]), rev(STC_TIME)[st["stc_timeout"]]
+        try:
+            if key == "stc-sens":
+                sens = rev(STC_SENS)[val]
+            elif key == "stc-timeout":
+                tmo = rev(STC_TIME)[val]
+            else:
+                focus = onoff(val)
+        except KeyError:
+            raise Fail("unknown value")
+        return DATA, bytes([0xFC, 0x05, 0x00, sens, focus, tmo])
+    if key == "wear":
+        return DATA, bytes([0xF8, 0x03, 0x00, onoff(val)])
+    if key == "apo":
+        # proved on a real XM4: the set opcode is F8 (FC is ignored) and only these two states are taken
+        if val not in APO_SET:
+            raise Fail("unknown timer")
+        return DATA, bytes([0xF8, 0x04, 0x01, APO_SET[val][0], APO_SET[val][1]])
+    if key == "optimize":
+        # never reached by verify or watch: only the page button (user present, headphones worn) sends this
+        return DATA, bytes([0x84, 0x01, 0x01, 0x01])
+    if key == "touch":
+        return DATA, bytes([0xD8, 0xD1, 0x01, onoff(val)])
+    if key == "button":
+        r = rev(BUTTON)
+        if val not in r:
+            raise Fail("unknown function")
+        return DATA, bytes([0xD8, 0xD1, 0x02, r[val]])
+    if key == "vguide":
+        return DATA2, bytes([0x48, 0x01, 0x01, onoff(val)])
+    raise Fail("unknown key " + key)
+
+
+def expect(key, val, val2, st):
+    """What the state must read after the write, for the read-back."""
+    if key == "mode":
+        return st.get("mode") == val
+    if key == "level":
+        return st.get("level") == int(val) and st.get("mode") == "ambient"
+    if key == "voice":
+        return st.get("voice") == (val == "on")
+    if key == "eq-preset":
+        return st.get("eq", {}).get("preset") == val
+    if key == "eq-band":
+        e = st.get("eq", {})
+        return (e.get("bass") if val == "bass" else e.get("bands", [None] * 5)[int(val) - 1]) == int(val2)
+    m = {"dsee": ("dsee", lambda v: v == "on"), "stc": ("stc", lambda v: v == "on"), "wear": ("wear", lambda v: v == "on"),
+         "touch": ("touch", lambda v: v == "on"), "vguide": ("vguide", lambda v: v == "on"), "apo": ("apo", lambda v: v),
+         "button": ("button", lambda v: v), "stc-sens": ("stc_sens", lambda v: v), "stc-timeout": ("stc_timeout", lambda v: v),
+         "stc-focus": ("stc_focus", lambda v: v == "on")}[key]
+    return st.get(m[0]) == m[1](val)
+
+
+def write_verified(link, key, val, val2=None):
+    """Write, then read until the headset shows the value (a mode change is notified ~0.35 s later)."""
+    mt, payload = build(link, key, val, val2)
+    link.put(mt, payload)
+    for _ in range(6):
+        time.sleep(0.4)
+        link.get(SET_FEAT[key])
+        if expect(key, val, val2, link.st):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- verify
+def snap(link, key):
+    for k in FEAT_KEYS[key]:
+        link.st.pop(k, None)  # a feature that stops answering must read as None, not as its old value
+    if link.get(key) is None:
+        link.get(key)  # one retry: a single missed answer must not read as "feature absent"
+    return {k: link.st.get(k) for k in FEAT_KEYS[key]}
+
+
+def verify(link, only, progress=None):
+    results, log = {}, []
+    seen = []
+
+    def step(feat, what, ok, detail):
+        name = feat.split(".")[0]
+        if progress and name not in seen:
+            seen.append(name)
+            progress(name)
+        log.append({"feature": feat, "step": what, "ok": ok, "detail": detail})
+        return ok
+
+    def cycle(feat, wkey, alt_of, back_of):
+        """read, write alt, read back, restore, read back again."""
+        o = snap(link, FEAT_KEYS_MAIN[feat])
+        if all(v is None for v in o.values()):
+            results[feat] = False
+            return step(feat, "read", False, "no answer")
+        step(feat, "read", True, o)
+        alt = alt_of(o)
+        if alt is None:
+            results[feat] = False
+            return step(feat, "plan", False, "no value to try")
+        ok_w = False
+        try:
+            ok_w = write_verified(link, wkey, *alt)
+            step(feat, "write+readback", ok_w, {"wrote": alt, "read": {k: link.st.get(k) for k in FEAT_KEYS[FEAT_KEYS_MAIN[feat]]}})
+        except Fail as e:
+            step(feat, "write", False, str(e))
+        ok_r = False
+        for _ in range(3):  # the restore is retried: leaving a setting changed is the one thing verify must not do
+            try:
+                ok_r = write_verified(link, wkey, *back_of(o))
+            except Fail as e:
+                step(feat, "restore", False, str(e))
+            if ok_r:
+                break
+        now = snap(link, FEAT_KEYS_MAIN[feat])
+        step(feat, "restore+readback", ok_r and now == o, {"original": o, "now": now})
+        results[feat] = ok_w and ok_r and now == o
+        return results[feat]
+
+    want = lambda f: not only or f in only
+    # listening mode: mode, level and voice are proved together
+    if want("mode") or want("level") or want("voice"):
+        o = snap(link, "mode")
+        if o["mode"] is None:
+            for f in ("mode", "level", "voice"):
+                results[f] = False
+            step("mode", "read", False, "no answer")
+        else:
+            step("mode", "read", True, o)
+            om, ol, ov = o["mode"], link.st.get("ambient_level") or o["level"] or 10, o["voice"]
+            om = "anc" if om == "wind" else om
+            try:
+                t = "anc" if om != "anc" else "ambient"
+                results["mode"] = step("mode", "write+readback", write_verified(link, "mode", t), {"wrote": t, "read": link.st.get("mode")})
+                nl = 7 if ol != 7 else 9
+                results["level"] = step("level", "write+readback", write_verified(link, "level", str(nl)), {"wrote": nl, "read": link.st.get("level")})
+                nv = "off" if ov else "on"
+                results["voice"] = step("voice", "write+readback", write_verified(link, "voice", nv), {"wrote": nv, "read": link.st.get("voice")})
+            except Fail as e:
+                step("mode", "write", False, str(e))
+            finally:
+                # restore: ambient first (it carries the level), then the original mode and voice
+                try:
+                    write_verified(link, "voice", "on" if ov else "off")
+                    if o["level"] and om == "ambient":
+                        write_verified(link, "level", str(o["level"]))
+                    write_verified(link, "mode", om)
+                except Fail as e:
+                    step("mode", "restore", False, str(e))
+                now = snap(link, "mode")
+                good = now["mode"] == o["mode"] and now["voice"] == o["voice"] and (now["level"] == o["level"] or o["mode"] != "ambient")
+                step("mode", "restore+readback", good, {"original": o, "now": now})
+                if not good:
+                    for f in ("mode", "level", "voice"):
+                        results[f] = False
+                if o["mode"] != "ambient":
+                    step("level", "note", True, "the stored ambient level cannot be read outside ambient: not restored to its old value")
+
+    def flip(key):  # bool settings
+        return lambda o: ("off" if list(o.values())[0] else "on",)
+
+    def same(key):
+        return lambda o: ("on" if list(o.values())[0] else "off",)
+
+    for feat, key in (("dsee", "dsee"), ("stc", "stc"), ("wear", "wear"), ("touch", "touch"), ("vguide", "vguide")):
+        if want(feat):
+            cycle(feat, key, flip(key), same(key))
+    if want("apo"):
+        cycle("apo", "apo", lambda o: (("taken-off" if o["apo"] == "off" else "off") if o["apo"] in APO_SET else None,),
+              lambda o: (o["apo"],))
+    if False and want("button"):  # D1 is the touch panel on the XM4; the custom button is elsewhere
+        cycle("button", "button", lambda o: (("ambient" if o["button"] == "google" else "google") if o["button"] in BUTTON.values() else None,),
+              lambda o: (o["button"],))
+    if want("stc_cfg"):
+        o = snap(link, "stc_cfg")
+        ok = o["stc_sens"] is not None
+        step("stc_cfg", "read", ok, o)
+        if ok:
+            r1 = cycle_one(link, step, "stc_cfg", "stc-sens", "high" if o["stc_sens"] != "high" else "low", o["stc_sens"], "stc_sens")
+            r2 = cycle_one(link, step, "stc_cfg", "stc-timeout", "long" if o["stc_timeout"] != "long" else "short", o["stc_timeout"], "stc_timeout")
+            r3 = cycle_one(link, step, "stc_cfg", "stc-focus", "off" if o["stc_focus"] else "on", "on" if o["stc_focus"] else "off", "stc_focus")
+            results["stc_cfg"] = r1 and r2 and r3
+        else:
+            results["stc_cfg"] = False
+    if want("eq"):
+        verify_eq(link, step, results)
+    for feat in ("pressure", "optimizer"):  # read-only; the optimizer is never started here
+        if want(feat):
+            o = snap(link, feat)
+            results[feat] = step(feat, "read", any(v is not None for v in o.values()), o)
+    for feat in ("battery", "codec", "fw"):  # read-only
+        if want(feat):
+            o = snap(link, feat)
+            results[feat] = step(feat, "read", any(v is not None for v in o.values()), o)
+    return results, log
+
+
+FEAT_KEYS_MAIN = {"dsee": "dsee", "stc": "stc", "wear": "wear", "touch": "touch", "vguide": "vguide", "apo": "apo", "button": "button"}
+
+
+def cycle_one(link, step, feat, key, alt, orig, statekey):
+    ok_w = write_verified(link, key, alt)
+    step(feat + "." + key, "write+readback", ok_w, {"wrote": alt, "read": link.st.get(statekey)})
+    ok_r = False
+    for _ in range(3):
+        try:
+            ok_r = write_verified(link, key, orig)
+        except Fail as e:
+            step(feat + "." + key, "restore", False, str(e))
+        if ok_r:
+            break
+    step(feat + "." + key, "restore+readback", ok_r, {"original": orig, "now": link.st.get(statekey)})
+    return ok_w and ok_r
+
+
+def verify_eq(link, step, results):
+    """Presets are proved on the live state. The bands are proved on custom slot 1 only after its own content was read,
+    so the user's custom curve is written back exactly as it was."""
+    o = snap(link, "eq")["eq"]
+    if o is None:
+        results["eq"] = False
+        step("eq", "read", False, "no answer")
+        return
+    step("eq", "read", True, o)
+    alt = "vocal" if o["preset"] != "vocal" else "bright"
+    ok_w = write_verified(link, "eq-preset", alt)
+    step("eq", "preset write+readback", ok_w, {"wrote": alt, "read": link.st.get("eq")})
+    ok_b = False
+    if ok_w and write_verified(link, "eq-preset", "custom1"):
+        c = dict(link.st["eq"])
+        step("eq", "custom1 read", True, c)
+        try:
+            nv = 1 if c["bands"][0] < 10 else -1
+            ok_b = write_verified(link, "eq-band", "1", str(c["bands"][0] + nv))
+            step("eq", "band write+readback", ok_b, {"wrote": c["bands"][0] + nv, "read": link.st.get("eq")})
+        finally:
+            back = write_verified(link, "eq-band", "1", str(c["bands"][0]))
+            step("eq", "band restore+readback", back, {"original": c["bands"][0], "now": link.st.get("eq")})
+            ok_b = ok_b and back
+    ok_r = False
+    for _ in range(3):
+        try:
+            ok_r = write_verified(link, "eq-preset", o["preset"]) if o["preset"] not in ("manual",) else True
+        except Fail as e:
+            step("eq", "restore", False, str(e))
+        if ok_r:
+            break
+    now = snap(link, "eq")["eq"]
+    step("eq", "restore+readback", ok_r and (now or {}).get("preset") == o["preset"], {"original": o["preset"], "now": now})
+    results["eq"] = ok_w and ok_r and (now or {}).get("preset") == o["preset"]
+    results["eq_bands"] = ok_b and results["eq"]
+
+
+# ---------------------------------------------------------------- commands
+def load_verified(addr):
+    try:
+        with open(VERIFIED) as f:
+            return json.load(f).get(addr, {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+PROBE = ("battery", "codec", "fw", "eq", "dsee", "stc", "stc_cfg", "wear", "apo", "touch", "vguide", "pressure", "optimizer")
+
+
+def _all_records():
+    try:
+        with open(VERIFIED) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def discovered(addr):
+    return load_verified(addr).get("discovered", {})
+
+
+def verified_keys(addr):
+    """Features the page may show and write: proved by verify (writes), or answered a plain read on first connect.
+    A feature verify marked false stays off."""
+    rec = load_verified(addr)
+    proved = rec.get("features", {})
+    out = {k for k, v in proved.items() if v}
+    for k, v in rec.get("discovered", {}).items():
+        if v and k not in proved:
+            out.add(k)
+    if "eq" in out and "eq_bands" not in proved:
+        out.add("eq_bands")
+    return sorted(out)
+
+
+def unknown_keys(addr):
+    """Features nobody has checked yet on this headset (neither verify nor a read probe): the page shows 'checking'."""
+    rec = load_verified(addr)
+    return [k for k in PROBE if k not in rec.get("features", {}) and k not in rec.get("discovered", {})]
+
+
+def discover(link, addr, say_progress=None):
+    """READ-ONLY probe, once per headset: ask each feature's get request and note which ones answer. Never writes
+    to the headset. The result goes to xm4-verified.json under 'discovered' (verify keeps its own 'features')."""
+    todo = unknown_keys(addr)
+    if not todo:
+        return
+    found = {}
+    for k in todo:
+        o = snap(link, k)
+        found[k] = any(v is not None for v in o.values())
+    try:
+        recs = _all_records()
+        rec = recs.setdefault(addr, {})
+        d = rec.setdefault("discovered", {})
+        d.update(found)
+        rec["discovered_at"] = int(time.time())
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = VERIFIED + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(recs, f, indent=1)
+        os.replace(tmp, VERIFIED)
+    except OSError:
+        pass
+
+
+def first_read(link, addr, emit=None):
+    """The read every connection starts with: baseline first (painted at once), then the one-time probe, then everything."""
+    if unknown_keys(addr):
+        link.read(["mode"])
+        if emit:
+            emit(public(addr, link))
+        discover(link, addr)
+    link.read(read_keys(addr))
+
+
+def read_keys(addr):
+    # only baseline and proved features are asked: an unproved one may never answer, and the wait is the page's loading time
+    vk = set(verified_keys(addr))
+    keys = ["mode"]
+    for f in ("battery", "codec", "fw", "eq", "dsee", "stc", "stc_cfg", "wear", "apo", "touch", "vguide", "pressure", "optimizer"):
+        if f in vk:
+            keys.append(f)
+    return keys
+
+
+def public(addr, link, busy="", error="", code=""):
+    info = bz_info(addr)
+    st = dict(link.st) if link else {}
+    out = {"ok": not error, "address": addr, "name": info["name"], "connected": info["connected"], "busy": bool(busy),
+           "battery": info["battery"], "verified": list(BASELINE) + [k for k in verified_keys(addr) if k not in BASELINE]}
+    out["checking"] = unknown_keys(addr)
+    out["absent"] = [k for k, v in discovered(addr).items() if not v and not load_verified(addr).get("features", {}).get(k)]
+    if busy:
+        out["busy_reason"] = busy
+        out["holder"] = holder()
+    if error:
+        out["error"] = error
+    if code:
+        out["code"] = code
+    bk = backup_load(addr)
+    if bk:
+        out["verify_backup"] = {"at": bk.get("at", 0)}
+    for k in ("mode", "level", "voice", "ambient_level", "eq", "dsee", "stc", "stc_sens", "stc_focus", "stc_timeout",
+              "wear", "apo", "touch", "vguide", "fw", "charging", "pressure", "optimizer"):
+        if k in st:
+            out[k] = st[k]
+    if "battery_mdr" in st and "battery" in out["verified"]:
+        out["battery"] = st["battery_mdr"]
+    codec = pa_codec(addr) or ""
+    if not codec and "codec" in out["verified"]:
+        codec = st.get("codec_mdr", "")
+    out["codec"] = codec
+    # the level is stored but only reported while ambient: keep the last one seen so the slider has a value
+    sf = os.path.join(STATE_DIR, "xm4-state.json")
+    try:
+        with open(sf) as f:
+            mem = json.load(f)
+    except (OSError, ValueError):
+        mem = {}
+    if st.get("ambient_level"):
+        if mem.get(addr) != st["ambient_level"]:
+            mem[addr] = st["ambient_level"]
+            os.makedirs(STATE_DIR, exist_ok=True)
+            common.write_atomic(sf, json.dumps(mem))
+    out["ambient_level"] = st.get("ambient_level") or mem.get(addr) or 10
+    if not busy and not error and "mode" in out:
+        try:
+            common.write_atomic(LAST, json.dumps(out))
+        except OSError:
+            pass
+    return out
+
+
+LOCK = os.path.join(STATE_DIR, "xm4.lock")
+LAST = os.path.join(STATE_DIR, "xm4-last.json")
+
+
+def lock_take():
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOCK, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError as e:
+        raise Fail("the state folder is not writable: %s" % e, "no_state_dir")
+
+
+def lock_drop():
+    try:
+        with open(LOCK) as f:
+            mine = f.read().strip() == str(os.getpid())
+        if mine:
+            os.unlink(LOCK)
+    except OSError:
+        pass
+
+
+def holder():
+    """Who has the channel when it is busy: another xm4-ctl of ours (the lock names a live pid), or another app."""
+    try:
+        with open(LOCK) as f:
+            pid = int(f.read().strip())
+        if pid != os.getpid():
+            os.kill(pid, 0)
+            return "xm4"
+    except (OSError, ValueError):
+        pass
+    return "other"
+
+
+# ---------------------------------------------------------------- verify backup
+BACKUP = os.path.join(STATE_DIR, "xm4-verify-backup.json")
+BACKUP_FEATS = ("mode", "dsee", "stc", "stc_cfg", "wear", "apo", "touch", "vguide", "eq")
+
+
+def backup_of(st):
+    """The settings verify will move, as read before its first write. Missing ones stay out."""
+    b = {}
+    if st.get("mode"):
+        b["mode"] = "anc" if st["mode"] == "wind" else st["mode"]
+        if st.get("ambient_level") or st.get("level"):
+            b["level"] = st.get("ambient_level") or st["level"]
+        if "voice" in st:
+            b["voice"] = bool(st["voice"])
+    for k in ("dsee", "stc", "wear", "touch", "vguide"):
+        if k in st:
+            b[k] = bool(st[k])
+    if st.get("apo") in APO_SET:
+        b["apo"] = st["apo"]
+    for k in ("stc_sens", "stc_timeout", "stc_focus"):
+        if k in st:
+            b[k] = st[k]
+    if st.get("eq") and st["eq"].get("preset") in rev(PRESETS):
+        b["eq_preset"] = st["eq"]["preset"]
+    return b
+
+
+def restore_plan(b):
+    """(key, value) writes that put a backup back. Same order verify restores in: voice, ambient level, mode."""
+    on = lambda v: "on" if v else "off"
+    plan = []
+    if "voice" in b:
+        plan.append(("voice", on(b["voice"])))
+    if b.get("mode") == "ambient" and b.get("level"):
+        plan.append(("level", str(b["level"])))
+    if b.get("mode"):
+        plan.append(("mode", b["mode"]))
+    for k in ("dsee", "stc", "wear", "touch", "vguide"):
+        if k in b:
+            plan.append((k, on(b[k])))
+    if b.get("apo") in APO_SET:
+        plan.append(("apo", b["apo"]))
+    if b.get("stc_sens") in rev(STC_SENS):
+        plan.append(("stc-sens", b["stc_sens"]))
+    if b.get("stc_timeout") in rev(STC_TIME):
+        plan.append(("stc-timeout", b["stc_timeout"]))
+    if "stc_focus" in b:
+        plan.append(("stc-focus", on(b["stc_focus"])))
+    if b.get("eq_preset") in rev(PRESETS) and b["eq_preset"] != "manual":
+        plan.append(("eq-preset", b["eq_preset"]))
+    return plan
+
+
+def backup_save(addr, st, path=None):
+    try:
+        os.makedirs(os.path.dirname(path or BACKUP), exist_ok=True)
+        common.write_atomic(path or BACKUP, json.dumps({"address": addr, "at": int(time.time()), "state": backup_of(st)}))
+    except OSError as e:
+        raise Fail("the state folder is not writable: %s" % e, "no_state_dir")
+
+
+def backup_load(addr=None, path=None):
+    try:
+        with open(path or BACKUP) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("state"), dict) or (addr and d.get("address") != addr):
+        return None
+    return d
+
+
+def backup_drop(path=None):
+    try:
+        os.unlink(path or BACKUP)
+    except OSError:
+        pass
+
+
+def restore_backup(link, d):
+    """Write the backup back; True when every write was taken (the file is then deleted by the caller)."""
+    ok = True
+    for key, val in restore_plan(d["state"]):
+        try:
+            ok = write_verified(link, key, val) and ok
+        except Fail:
+            ok = False
+    return ok
+
+
+def verify_clean(log):
+    """A run leaves nothing changed when no restore step failed."""
+    return not any("restore" in e["step"] and not e["ok"] for e in log)
+
+
+def say(o):
+    common.out(o, compact=True)
+
+
+def pick_addr(args):
+    if "--addr" in args:
+        i = args.index("--addr")
+        a = args[i + 1].upper()
+        del args[i:i + 2]
+        return a
+    d = detect()
+    return d[0]["address"] if d else ""
+
+
+def connect(addr, patient=False):
+    # the headset resets a channel opened right after the previous one closed, and the old one lingers a few
+    # seconds as busy: a one-shot proof run waits and tries again; the page's watch does not (it has its own timer)
+    for attempt in range(8 if patient else 1):
+        link = Link(addr)
+        try:
+            link.open()
+            lock_take()
+            return link
+        except (Fail, Busy):
+            link.close()
+            if attempt >= (7 if patient else 0):
+                raise
+            time.sleep(3)
+
+
+def apply_set(link, parts):
+    if len(parts) < 2:
+        raise Fail("set KEY VALUE")
+    key, val = parts[0], parts[1]
+    val2 = parts[2] if len(parts) > 2 else None
+    if key == "eq-band" and val2 is None:
+        raise Fail("eq-band N VALUE")
+    if key not in SET_FEAT:
+        raise Fail("unknown key " + key)
+    need = {"eq-preset": "eq", "eq-band": "eq_bands", "stc-sens": "stc_cfg", "stc-timeout": "stc_cfg", "stc-focus": "stc_cfg", "optimize": "optimizer"}.get(key, key)
+    if key not in BASELINE and need not in verified_keys(link.addr):
+        raise Fail("%s is not proved on this headset (run: xm4-ctl verify)" % key)
+    if key == "optimize":
+        link.get("optimizer")
+        if link.st.get("optimizer") != "idle":
+            raise Fail("the noise canceling optimizer is not idle")
+        mt, payload = build(link, key, val)
+        link.put(mt, payload)
+        return
+    if not write_verified(link, key, val, val2):
+        raise Fail("the headset did not take the value")
+
+
+def _mkstate():
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        return os.access(STATE_DIR, os.W_OK)
+    except OSError:
+        return False
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__)
+        return 2
+    cmd = args.pop(0)
+    global SRC
+    SRC = cmd
+    if cmd == "writes":
+        # writes Rigset made without a click (verify, restore); empty = every write was a click
+        say({"ok": True, "unclicked": unclicked_writes(), "log": WRITES_LOG})
+        return 0
+    if cmd == "last":
+        # the page paints this at once, marked stale, while the channel opens
+        try:
+            with open(LAST) as f:
+                o = json.load(f)
+            o["stale"] = True
+            say(o)
+        except (OSError, ValueError):
+            say({"ok": False, "error": "no cached status"})
+        return 0
+    if cmd == "detect":
+        say({"ok": True, "devices": detect()})
+        return 0
+    if cmd not in ("last", "detect") and not os.access(STATE_DIR, os.W_OK) and not _mkstate():
+        say({"ok": False, "error": "the state folder is not writable", "code": "no_state_dir"})
+        return 1
+    addr = pick_addr(args)
+    if not addr:
+        say({"ok": False, "connected": False, "error": "no Sony headset connected"})
+        return 1
+    link = None
+    if cmd == "watch":
+        # watch owns its reconnects (see watch)
+        try:
+            link = connect(addr)
+        except (Busy, Fail, OSError):
+            link = None
+        signal.signal(signal.SIGTERM, lambda *_: (link and link.close(), os._exit(0)))
+        watch(link, addr)
+        return 0
+    paused_by_me = False
+    if cmd in ("verify", "set", "restore-backup"):
+        atexit.register(lambda: os.path.exists(PAUSE) and open(PAUSE).read().strip() == str(os.getpid()) and os.unlink(PAUSE))
+        # ask a running page watcher to let go of the channel while this command works
+        try:
+            common.write_atomic(PAUSE, str(os.getpid()))
+        except OSError as e:
+            say({"ok": False, "error": "the state folder is not writable: %s" % e, "code": "no_state_dir"})
+            return 1
+        paused_by_me = True
+        time.sleep(1.5)
+    try:
+        link = connect(addr, patient=cmd in ("verify", "set", "restore-backup"))
+    except Busy as e:
+        say(public(addr, None, busy=str(e)))
+        return 0
+    except (Fail, OSError) as e:
+        say(public(addr, None, error=str(e), code=getattr(e, "code", "")))
+        return 1
+    signal.signal(signal.SIGTERM, lambda *_: (link.close(), os._exit(0)))
+    try:
+        if cmd == "status":
+            first_read(link, addr)
+            say(public(addr, link))
+        elif cmd == "set":
+            first_read(link, addr)
+            apply_set(link, args)
+            link.read(read_keys(addr))
+            say(public(addr, link))
+        elif cmd == "verify":
+            only = set(args)
+            link.read(["mode", "eq", "dsee", "stc", "stc_cfg", "wear", "apo", "touch", "vguide"])
+            backup_save(addr, link.st)  # before the first write: if the headset drops mid-run, the next open offers Restore
+            res, log = verify(link, only, lambda f: say({"progress": f}))
+            if verify_clean(log):
+                backup_drop()
+            db = {}
+            try:
+                with open(VERIFIED) as f:
+                    db = json.load(f)
+            except (OSError, ValueError):
+                pass
+            cur = db.get(addr, {"features": {}})
+            cur["features"].update(res)
+            cur["at"] = int(time.time())
+            cur["log"] = log
+            db[addr] = cur
+            os.makedirs(STATE_DIR, exist_ok=True)
+            common.write_atomic(VERIFIED, json.dumps(db, indent=1))
+            say({"ok": True, "results": res, "log": log})
+        elif cmd == "restore-backup":
+            d = backup_load(addr)
+            if not d:
+                say({"ok": False, "error": "no backup for this headset", "code": "no_backup"})
+                return 1
+            link.read(read_keys(addr))
+            if not restore_backup(link, d):
+                say({"ok": False, "error": "the headset did not take every value; the backup stays"})
+                return 1
+            backup_drop()
+            link.read(read_keys(addr))
+            say(public(addr, link))
+        else:
+            say({"ok": False, "error": "unknown command " + cmd})
+            return 2
+    except (Fail, OSError) as e:
+        say({"ok": False, "error": str(e), "code": getattr(e, "code", "")})
+        return 1
+    finally:
+        link.close()
+        if paused_by_me:
+            try:
+                os.unlink(PAUSE)
+            except OSError:
+                pass
+    return 0
+
+
+PAUSE = os.path.join(STATE_DIR, "xm4.pause")
+HUMAN = "Headphones did not answer, trying again"
+
+
+def paused():
+    """A proof run asks the page watcher to let go of the channel while it works."""
+    try:
+        with open(PAUSE) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return pid != os.getpid()
+    except (OSError, ValueError):
+        return False
+
+
+def ident(parts):
+    """Two queued sets with the same identity are the same control: the later one wins."""
+    return parts[0] + (" " + parts[1] if parts[0] == "eq-band" and len(parts) > 1 else "")
+
+
+def assume(st, key, val, val2=None):
+    """Make the local state read as if the write had landed, so the next frame is built on it."""
+    on = val == "on"
+    if key == "mode":
+        st["mode"] = val
+    elif key == "level":
+        st["level"] = st["ambient_level"] = int(val)
+        st["mode"] = "ambient"
+    elif key == "voice":
+        st["voice"] = on
+    elif key == "eq-preset":
+        st.setdefault("eq", {})["preset"] = val
+    elif key == "eq-band" and "eq" in st:
+        i = 0 if val == "bass" else int(val)
+        e = st["eq"]
+        if i == 0:
+            e["bass"] = int(val2)
+        else:
+            e["bands"] = list(e["bands"])
+            e["bands"][i - 1] = int(val2)
+    elif key in ("dsee", "stc", "wear", "touch", "vguide"):
+        st[key] = on
+    elif key == "apo":
+        st["apo"] = val
+    elif key == "stc-sens":
+        st["stc_sens"] = val
+    elif key == "stc-timeout":
+        st["stc_timeout"] = val
+    elif key == "stc-focus":
+        st["stc_focus"] = on
+
+
+def watch(link, addr):
+    """One connection for the page's lifetime: every set goes through it; a drop reconnects quietly with backoff
+    and the pending set is replayed once. A write returns at the ACK (no poll): the notification or one read
+    after the burst confirms it, and a value the headset did not take is reported and rolled back."""
+    buf = ""
+    last = ""
+    pending = []
+    backoff = 1
+    fails = 0
+    retry_at = 0.0
+    eof = False
+    unconfirmed = {}   # identity -> (key, val, val2) written, not yet seen back
+    confirm_at = 0.0
+    if link is not None:
+        try:
+            first_read(link, addr, say)
+            say(public(addr, link))
+        except (Fail, OSError):
+            link.close()
+            link = None
+    while True:
+        if link is not None and paused():
+            link.close()
+            link = None
+            say(public(addr, None, busy="testing"))
+        r, _, _ = select.select([0] + ([link.sock] if link else []), [], [], 0.2 if link else 0.5)
+        if 0 in r:
+            chunk = os.read(0, 4096)
+            if not chunk:
+                eof = True
+            buf += chunk.decode("utf-8", "replace")
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                p = line.split()
+                if p and p[0] == "set" and len(p) > 2:
+                    pending = [q for q in pending if not (q.split()[:1] == ["set"] and ident(q.split()[1:]) == ident(p[1:]))]
+                if line.strip():
+                    pending.append(line)
+                    pending = pending[-12:]
+        if eof:
+            if link:
+                link.close()
+            return
+        if link is None:
+            if time.time() < retry_at:
+                continue
+            if paused():
+                retry_at = time.time() + 1
+                continue
+            try:
+                link = connect(addr)
+                first_read(link, addr, say)
+                say(public(addr, link))
+                backoff = 1
+                fails = 0
+            except Busy as e:
+                say(public(addr, None, busy=str(e)))
+                retry_at = time.time() + 3
+                continue
+            except (Fail, OSError):
+                if link:
+                    link.close()
+                link = None
+                fails += 1
+                if fails >= 2:
+                    say(public(addr, None, error=HUMAN))
+                retry_at = time.time() + backoff
+                backoff = min(backoff * 2, 8)
+                continue
+        try:
+            while pending:
+                line = pending[0]
+                p = line.split()
+                if p and p[0] == "set":
+                    t0 = time.time()
+                    try:
+                        key, val = p[1], p[2]
+                        val2 = p[3] if len(p) > 3 else None
+                        if key not in SET_FEAT:
+                            raise Fail("unknown key " + key)
+                        need = {"eq-preset": "eq", "eq-band": "eq_bands", "stc-sens": "stc_cfg", "stc-timeout": "stc_cfg", "stc-focus": "stc_cfg", "optimize": "optimizer"}.get(key, key)
+                        if key not in BASELINE and need not in verified_keys(addr):
+                            raise Fail("%s is not proved on this headset" % key)
+                        if key == "optimize":
+                            link.get("optimizer")
+                            if link.st.get("optimizer") != "idle":
+                                raise Fail("the noise canceling optimizer is not idle")
+                            link.put(*build(link, key, val))
+                            say({"ok": True, "ack": key, "ms": round((time.time() - t0) * 1000)})
+                            pending.pop(0)
+                            continue
+                        mt, payload = build(link, key, val, val2)
+                        link.put(mt, payload)
+                        assume(link.st, key, val, val2)
+                        unconfirmed[ident(p[1:])] = (key, val, val2)
+                        confirm_at = time.time() + 0.6
+                        say({"ok": True, "ack": key, "ms": round((time.time() - t0) * 1000)})
+                    except Fail as e:
+                        if link.sock is None or str(e).startswith(("the Sony channel", "the headset did not")):
+                            raise
+                        pending.pop(0)
+                        say({"ok": False, "error": str(e), "address": addr, "rejected": True})
+                        say(public(addr, link))
+                        continue
+                elif p and p[0] == "status":
+                    link.read(read_keys(addr))
+                    say(public(addr, link))
+                pending.pop(0)
+            # notifications (the NC/AMB button, the app, wearing changes) arrive unasked
+            before = json.dumps(link.st, sort_keys=True)
+            for _ in link.frames(0.02):
+                pass
+            if unconfirmed and time.time() >= confirm_at and not pending:
+                # one read per feature after the burst; whatever does not match was not taken
+                # a slow headset (speak-to-chat answers late) gets the same 6 reads as write_verified before it counts as refused
+                for _ in range(6):
+                    for feat in sorted({SET_FEAT[k[0]] for k in unconfirmed.values()}):
+                        link.get(feat)
+                    bad = [v for v in unconfirmed.values() if not expect(v[0], v[1], v[2], link.st)]
+                    if not bad:
+                        break
+                    time.sleep(0.4)
+                unconfirmed.clear()
+                if bad:
+                    say({"ok": False, "error": "the headphones did not take " + bad[0][0] + " (they kept the old value)", "address": addr, "rejected": True})
+                say(public(addr, link))
+                last = json.dumps(link.st, sort_keys=True)
+                continue
+            now = json.dumps(link.st, sort_keys=True)
+            if now != before and now != last and not unconfirmed:
+                last = now
+                say(public(addr, link))
+        except (Fail, OSError):
+            # the pending line stays at the head and is replayed once on the new connection
+            link.close()
+            link = None
+            retry_at = time.time() + 0.3
+            fails = 0
+            unconfirmed.clear()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

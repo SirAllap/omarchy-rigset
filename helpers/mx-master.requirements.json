@@ -1,0 +1,77 @@
+{
+ "device": "mx-master",
+ "name": "Logitech MX Master 3",
+ "requirements": [
+  {
+   "id": "udev-mx-master",
+   "what": {
+    "en": "Permission to talk to the mouse",
+    "es": "Permiso para hablar con el ratón"
+   },
+   "check": [
+    [
+     "@hidraw-any-writable",
+     "046D:C52B,046D:C534,046D:C539,046D:C53A,046D:C53D,046D:C53F,046D:C541,046D:C545,046D:C547,046D:C548,046D:C54D",
+     "^MX Master 3"
+    ],
+    [
+     "@rule-current",
+     "/etc/udev/rules.d/61-sirallap-rigset-mx-master.rules",
+     "udev/61-sirallap-rigset-mx-master.rules"
+    ]
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/61-sirallap-rigset-mx-master.rules",
+      "source": "udev/61-sirallap-rigset-mx-master.rules"
+     }
+    ],
+    "trigger": [
+     "hidraw"
+    ],
+    "legacy": {
+     "path": "/etc/udev/rules.d/61-serallap-rigset.rules",
+     "after_all": [
+      "/etc/udev/rules.d/61-sirallap-rigset-mx-master.rules",
+      "/etc/udev/rules.d/61-sirallap-rigset-yeti.rules",
+      "/etc/udev/rules.d/61-sirallap-rigset-prox.rules"
+     ]
+    }
+   },
+   "undo": "log",
+   "level": "required"
+  },
+  {
+   "id": "udev-uinput",
+   "what": {
+    "en": "Permission to create virtual keys",
+    "es": "Permiso para crear teclas virtuales"
+   },
+   "check": [
+    "@writable",
+    "/dev/uinput"
+   ],
+   "apply": {
+    "kind": "file",
+    "files": [
+     {
+      "dest": "/etc/udev/rules.d/60-sirallap-uinput.rules",
+      "source": "udev/60-sirallap-uinput.rules"
+     }
+    ],
+    "trigger": [
+     "misc"
+    ]
+   },
+   "undo": "log",
+   "level": "optional",
+   "shared_key": "udev:uinput",
+   "degrades": {
+    "en": "button and key remap is off",
+    "es": "el remapeo de botones y teclas queda desactivado"
+   }
+  }
+ ]
+}
